@@ -1,0 +1,9 @@
+# Address GitLab connects to: gitaly_address = "tcp://<host>:8075" in gitlab.rb
+listen_addr = "0.0.0.0:8075"
+
+# Must equal gitaly_token in gitlab.rb (not enforced yet).
+# auth_token = "change-me"
+
+# One entry per GitLab repository storage name.
+[[storage]]
+name = "default"

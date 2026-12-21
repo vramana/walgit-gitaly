@@ -1,0 +1,3 @@
+[submodule "vendor/walgit"]
+	path = vendor/walgit
+	url = https://github.com/tobi/walgit
