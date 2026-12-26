@@ -7,7 +7,7 @@ object storage (Hetzner Object Storage, S3, GCS) with the local disk used only a
 GitLab itself is unchanged: disable the bundled Gitaly and point the repository storage at this
 server. See [docs/PLAN.md](docs/PLAN.md) for the architecture and roadmap.
 
-**Status:** skeleton. `ServerService` works; every other RPC returns `UNIMPLEMENTED`.
+**Status:** every Gitaly RPC GitLab 19.6.3 calls is implemented (see `docs/RPC_INVENTORY.md`); not yet run against a real GitLab.
 
 ## Layout
 

@@ -64,10 +64,38 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
   (`BackupRepository`/`RestoreRepository` can become near no-ops: the bucket is the backup).
 - Object pools (`ObjectPoolService`): decide whether to implement or report unsupported.
 
+## Decisions
+- **Repository ids**: a pure function of `relative_path` (`repo_path.rs`).
+  `@hashed/ab/cd/<hex>[.wiki|.design].git` → walgit `hashed/<hex>[.wiki|.design]` (likewise
+  `@pools`, `@snippets`); anything else → `path/<sha256(relative_path)>`. No lookup table.
+- **Storages**: one walgit store + registry per Gitaly storage, configured inline
+  (`[storage.walgit]` is a walgit.toml document). Separate storages use separate buckets or
+  prefixes and cache dirs.
+- **walgit's HTTP server is not used**: this process embeds walgit-store/-wal/-git directly.
+- **Writes** go through a scratch repository with alternates to the cache, then one
+  `publish_push` (pack + ref transaction, one manifest CAS). See `write.rs`.
+- **Quarantine**: GitLab's `/allowed` checks call back with `git_object_directory`; we hand out
+  an opaque token for the scratch object dir (`AppState::register_quarantine`).
+- **Hooks**: `gitlab.rs` calls `/internal/allowed` + `/internal/pre_receive` before the CAS and
+  `/internal/post_receive` after it, as Gitaly's hooks do.
+- **Auth**: Gitaly v2 tokens (HMAC-SHA256 over the timestamp, ±30 s); health check exempt.
+
+## State (all of it)
+- **Object store** (source of truth): each repository's WAL under `repos/<owner>/<name>/`
+  (walgit), plus the sidecar objects in `src/sidecar.rs` (custom hooks tarball, pool link).
+- **Cache dirs** (`[storage.walgit.cache] dir`): disposable materialized copies; wipe freely.
+- **Scratch dir** (`[process] scratch_dir`): scratch repos and quarantines of in-flight writes.
+- **Memory** (`AppState`): open repository handles (walgit `Registry`), and the quarantine
+  registry. Quarantine tokens are bound to the issuing `instance_name`, so GitLab's `/allowed`
+  callbacks must reach the instance handling the push: one walgit-gitaly address per storage.
+- **Process identity**: `instance_name` (config) → walgit's writer id `<name>/<pid>`.
+- **Nothing implicit**: subprocesses get only `[process]` (git binary, `PATH`,
+  `network_env`); no `TMPDIR`/proxy/`RUST_LOG`/`WALGIT__*` is read from the environment; `auth`
+  and `hooks` have no defaults; git features are probed once (`exec::GitInfo`), not tried.
+
 ## Open questions
-- Repo key layout in the bucket: reuse GitLab's `@hashed/...` path directly, or map via a table?
-- One walgit "instance" per storage, or one shared instance with namespaced repos?
-- Should walgit's own HTTP/web UI be disabled entirely in this mode?
+- Hetzner Object Storage must honour conditional PUT (`If-None-Match: *`, `If-Match`) or the
+  manifest CAS is unsafe. Run `vendor/walgit/crates/walgit-store/tests/contract.rs` against it.
 - Which GitLab feature flags assume local filesystem access to repositories (none should, since
   GitLab 14 removed NFS/rugged paths — verify).
 - Concurrency: GitLab may issue reads during a receive; walgit's manifest CAS should cover this,

@@ -24,18 +24,39 @@ walgit-config = { path = "vendor/walgit/crates/walgit-config" }
 walgit-store = { path = "vendor/walgit/crates/walgit-store" }
 walgit-git = { path = "vendor/walgit/crates/walgit-git" }
 walgit-wal = { path = "vendor/walgit/crates/walgit-wal" }
+walgit-proto = { path = "vendor/walgit/crates/walgit-proto" }
 
 anyhow = "1"
+async-stream = "0.3"
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+base64 = "0.22"
+bytes = "1"
+futures = "0.3"
+jiff = "0.2"
+tokio-util = { version = "0.7", features = ["compat", "io"] }
+yamux = "0.14"
+regex = "1"
+rustix = { version = "1", features = ["fs"] }
+sha1 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
 prost = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
 prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 toml = "0.9"
 tonic = "0.14"
+tonic-health = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
+tower = "0.5"
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,9 +1,57 @@
 # Address GitLab connects to: gitaly_address = "tcp://<host>:8075" in gitlab.rb
 listen_addr = "0.0.0.0:8075"
 
-# Must equal gitaly_token in gitlab.rb (not enforced yet).
-# auth_token = "change-me"
+# This instance's identity: recorded as the writer of every manifest/lease it writes, and the
+# owner of the quarantine tokens it gives GitLab. Unique per running process.
+instance_name = "walgit-gitaly-1"
 
-# One entry per GitLab repository storage name.
+# tracing filter (RUST_LOG is not read).
+log_filter = "info"
+
+# How callers authenticate. mode = "token" (gitaly_token in gitlab.rb) or "none".
+[auth]
+mode = "token"
+token = "change-me"
+
+# Who decides whether a ref change is allowed. mode = "gitlab" or "allow_all" (testing only).
+[hooks]
+mode = "gitlab"
+url = "http://127.0.0.1:8080"
+secret_file = "/etc/gitlab/gitlab-secrets/.gitlab_shell_secret"
+
+# Everything subprocesses see. Nothing is inherited from this server's own environment.
+[process]
+# Scratch repositories, push quarantines and temp files (whole packs land here).
+scratch_dir = "/var/cache/walgit-gitaly/scratch"
+git_bin = "/usr/bin/git"
+path = "/usr/local/bin:/usr/bin:/bin"
+
+# Only for commands that contact remote repositories (mirrors, imports).
+[process.network_env]
+# https_proxy = "http://proxy.internal:3128"
+# no_proxy = "localhost,127.0.0.1"
+# SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt"
+
+# One entry per GitLab repository storage name. `walgit` is a walgit.toml document for that
+# storage's engine (see vendor/walgit/walgit.toml.example). WALGIT__* environment overrides are
+# NOT applied; credentials are read from the env vars named here.
 [[storage]]
 name = "default"
+
+[storage.walgit.store]
+backend = "s3"
+bucket = "gitlab-repositories"
+prefix = "default"
+
+[storage.walgit.store.s3]
+# Hetzner Object Storage: https://<location>.your-objectstorage.com
+endpoint = "https://fsn1.your-objectstorage.com"
+region = "fsn1"
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+force_path_style = false
+
+[storage.walgit.cache]
+dir = "/var/cache/walgit-gitaly/default"
+# A real disk: keep every repository fully local, evict only under disk pressure.
+mode = "disk"

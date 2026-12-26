@@ -9,31 +9,50 @@ use gitaly_proto::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::config::Config;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::state::AppState;
 
 pub struct Server {
     storages: Vec<String>,
+    /// Storage name → its walgit cache directory (the only local disk a storage uses).
+    cache_dirs: Vec<(String, PathBuf)>,
     git_version: String,
 }
 
 impl Server {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(state: Arc<AppState>) -> Self {
         Self {
-            storages: config.storages.iter().map(|s| s.name.clone()).collect(),
-            git_version: detect_git_version(),
+            storages: state.storages.keys().cloned().collect(),
+            cache_dirs: state
+                .storages
+                .iter()
+                .map(|(name, s)| (name.clone(), s.walgit.cache.dir.clone()))
+                .collect(),
+            git_version: state.exec.git.version.clone(),
         }
     }
 }
 
-/// `git version 2.47.1` -> `2.47.1`; empty if git is missing.
-fn detect_git_version() -> String {
-    std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|s| s.trim().strip_prefix("git version ").map(str::to_owned))
-        .unwrap_or_default()
+/// `(available, used)` bytes of the filesystem holding `dir`, like Gitaly's `statfs`-based
+/// figures (`Bavail * Bsize`, `(Blocks - Bfree) * Bsize`); zeros when it cannot be read.
+fn disk_usage(dir: &Path) -> (i64, i64) {
+    match rustix::fs::statvfs(dir) {
+        Ok(st) => {
+            let bsize = st.f_frsize;
+            let available = st.f_bavail.saturating_mul(bsize);
+            let used = st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(bsize);
+            (
+                i64::try_from(available).unwrap_or(i64::MAX),
+                i64::try_from(used).unwrap_or(i64::MAX),
+            )
+        }
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "statvfs on cache dir failed");
+            (0, 0)
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -65,15 +84,18 @@ impl ServerService for Server {
         &self,
         _request: Request<DiskStatisticsRequest>,
     ) -> Result<Response<DiskStatisticsResponse>, Status> {
-        // Object storage has no meaningful "available" figure; report zeros until we
-        // decide what GitLab's admin page should show (bucket usage? cache disk?).
+        // Object storage has no meaningful "available" figure; what can run out on this host is
+        // the walgit cache disk, so that is what GitLab's admin page shows.
         let storage_statuses = self
-            .storages
+            .cache_dirs
             .iter()
-            .map(|name| disk_statistics_response::StorageStatus {
-                storage_name: name.clone(),
-                available: 0,
-                used: 0,
+            .map(|(name, dir)| {
+                let (available, used) = disk_usage(dir);
+                disk_statistics_response::StorageStatus {
+                    storage_name: name.clone(),
+                    available,
+                    used,
+                }
             })
             .collect();
         Ok(Response::new(DiskStatisticsResponse { storage_statuses }))

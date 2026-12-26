@@ -14,16 +14,54 @@ path = "src/main.rs"
 
 [dependencies]
 gitaly-proto.workspace = true
+walgit-config.workspace = true
+walgit-store.workspace = true
+walgit-git.workspace = true
+walgit-wal.workspace = true
+walgit-proto.workspace = true
+async-stream.workspace = true
+hex.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+hmac.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+jiff.workspace = true
+tokio-util.workspace = true
+yamux.workspace = true
+regex.workspace = true
+rustix.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 anyhow.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 clap.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true
 tonic.workspace = true
+tonic-health.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+flate2 = "1"
+tempfile.workspace = true
+sha2.workspace = true
+hex.workspace = true
+walgit-config.workspace = true
+walgit-store.workspace = true
+walgit-git.workspace = true
