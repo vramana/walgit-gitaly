@@ -613,22 +613,26 @@ impl RepositoryService for Service {
         Ok(Response::new(FetchSourceBranchResponse { result: true }))
     }
 
+    /// Gitaly's `git fsck`: no `--strict`, and the same `fsck.*` exceptions, so old harmless
+    /// defects (zero-padded modes, bad timezones) are not reported as corruption.
     async fn fsck(&self, request: Request<FsckRequest>) -> Result<Response<FsckResponse>, Status> {
         let req = request.into_inner();
         let open = self.open(req.repository.as_ref()).await?;
-        let handle = open.handle.clone();
         let output = open
-            .read(|_dir| async move {
-                let mut lines = Vec::new();
-                let report = handle
-                    .local()
-                    .fsck_streaming(req.repo_only, |l| lines.push(l))
-                    .await
-                    .map_err(|e| Status::internal(format!("fsck: {e}")))?;
-                Ok((!report.ok).then(|| {
-                    let mut text = lines.join("\n");
-                    text.push('\n');
-                    text.into_bytes()
+            .read(|dir| async move {
+                let mut args: Vec<String> = FSCK_CONFIG
+                    .iter()
+                    .flat_map(|(k, v)| ["-c".to_owned(), format!("{k}={v}")])
+                    .collect();
+                args.extend(["fsck", "--no-progress", "--no-dangling"].map(str::to_owned));
+                if req.repo_only {
+                    args.push("--no-full".to_owned());
+                }
+                let out = git::run_raw(&dir, &args, None).await?;
+                Ok((!out.success()).then(|| {
+                    let mut text = out.stdout.clone();
+                    text.extend_from_slice(&out.stderr);
+                    text
                 }))
             })
             .await?;
@@ -1651,6 +1655,13 @@ async fn extract_snapshot(
     }
     Ok(())
 }
+
+/// Gitaly v19.6.3 `templateFsckConfiguration("fsck")` (internal/git/gitcmd/command_description.go).
+pub(crate) const FSCK_CONFIG: [(&str, &str); 3] = [
+    ("fsck.badTimezone", "ignore"),
+    ("fsck.missingSpaceBeforeDate", "ignore"),
+    ("fsck.zeroPaddedFilemode", "ignore"),
+];
 
 #[cfg(test)]
 mod tests {

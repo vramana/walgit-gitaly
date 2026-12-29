@@ -105,7 +105,7 @@ impl AppState {
         if config.auth.token().is_none() {
             tracing::warn!("auth.mode = none: calls are not authenticated");
         }
-        let exec = Exec::new(&config.process)?;
+        let exec = Exec::new(&config.process, &config.instance_name)?;
         Ok(Self::new(
             config.instance_name.clone(),
             storages,

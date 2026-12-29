@@ -1,3 +1,4 @@
 [submodule "vendor/walgit"]
 	path = vendor/walgit
-	url = https://github.com/tobi/walgit
+	url = https://github.com/vramana/walgit
+	branch = walgit-gitaly

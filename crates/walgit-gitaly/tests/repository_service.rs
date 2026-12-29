@@ -1120,6 +1120,52 @@ async fn fetch_source_branch() {
     assert_eq!(err.code(), Code::InvalidArgument);
 }
 
+/// Gitaly ignores old harmless defects (`zeroPaddedFilemode`, as in sinatra's history) but
+/// still reports real problems; `gitlab:git:fsck` must agree with it.
+#[tokio::test]
+async fn fsck_ignores_what_gitaly_ignores() {
+    let server = common::start().await;
+    let mut c = client(&server).await;
+    let fsck = |path: &str| FsckRequest {
+        repository: Some(repo(path)),
+        repo_only: false,
+    };
+
+    let padded = hashed_path("fsck-zero-padded");
+    seed(
+        &server,
+        &padded,
+        r#"
+blob=$(printf 'x\n' | git hash-object -w --stdin)
+sub=$(printf '100644 blob %s\tf\n' "$blob" | git mktree)
+root=$(perl -e 'print "040000 d\0", pack("H*", $ARGV[0])' "$sub" | git hash-object -t tree --literally -w --stdin)
+git update-ref refs/heads/main "$(git commit-tree "$root" -m padded)"
+"#,
+    )
+    .await;
+    let resp = c.fsck(fsck(&padded)).await.unwrap().into_inner();
+    assert!(
+        resp.error.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&resp.error)
+    );
+
+    let broken = hashed_path("fsck-missing-email");
+    seed(
+        &server,
+        &broken,
+        r#"
+tree=$(git mktree </dev/null)
+commit=$(printf 'tree %s\nauthor Jane 1700000000 +0000\ncommitter Jane <j@x> 1700000000 +0000\n\nbad\n' "$tree" | git hash-object -t commit --literally -w --stdin)
+git update-ref refs/heads/main "$commit"
+"#,
+    )
+    .await;
+    let resp = c.fsck(fsck(&broken)).await.unwrap().into_inner();
+    let text = String::from_utf8_lossy(&resp.error);
+    assert!(text.contains("missingEmail"), "{text}");
+}
+
 #[tokio::test]
 async fn fsck_and_checksum() {
     let server = common::start().await;

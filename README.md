@@ -16,7 +16,7 @@ server. See [docs/PLAN.md](docs/PLAN.md) for the architecture and roadmap.
 | `proto/gitaly/` | Gitaly `.proto` files, pinned to the release in `VERSION` |
 | `crates/gitaly-proto` | Generated tonic/prost bindings |
 | `crates/walgit-gitaly` | The server |
-| `vendor/walgit` | walgit, as a git submodule (engine crates used by path) |
+| `vendor/walgit` | walgit, as a git submodule (engine crates used by path): branch `walgit-gitaly` of the fork [vramana/walgit](https://github.com/vramana/walgit), upstream plus fixes not yet merged there |
 
 ## Develop
 

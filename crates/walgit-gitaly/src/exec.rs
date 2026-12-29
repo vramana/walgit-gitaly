@@ -76,9 +76,12 @@ impl GitInfo {
 pub struct Exec {
     pub git_bin: PathBuf,
     pub path: OsString,
+    /// This instance's own scratch directory: `<process.scratch_dir>/<instance_name>`.
     pub scratch_dir: PathBuf,
     pub network_env: Vec<(String, String)>,
     pub git: GitInfo,
+    /// Held for the life of the process: proves `scratch_dir` belongs to a live instance.
+    _scratch_lock: ScratchLock,
 }
 
 /// Oldest git this server supports (`merge-tree --write-tree`, `cat-file --batch-command`,
@@ -86,13 +89,13 @@ pub struct Exec {
 const MIN_GIT: (u32, u32) = (2, 40);
 
 impl Exec {
-    pub fn new(cfg: &ProcessConfig) -> anyhow::Result<Arc<Self>> {
+    /// Resolve git, probe it, and take ownership of `<scratch_dir>/<instance_name>` (see
+    /// [`claim_scratch`]).
+    pub fn new(cfg: &ProcessConfig, instance_name: &str) -> anyhow::Result<Arc<Self>> {
         let path = OsString::from(&cfg.path);
         let git_bin = resolve(&cfg.git_bin, &path)
             .with_context(|| format!("git binary {:?} not found in {:?}", cfg.git_bin, cfg.path))?;
-        std::fs::create_dir_all(&cfg.scratch_dir)
-            .with_context(|| format!("creating scratch_dir {}", cfg.scratch_dir.display()))?;
-        let scratch_dir = std::fs::canonicalize(&cfg.scratch_dir)?;
+        let (scratch_dir, scratch_lock) = claim_scratch(&cfg.scratch_dir, instance_name)?;
         let out = std::process::Command::new(&git_bin)
             .arg("--version")
             .env_clear()
@@ -123,6 +126,7 @@ impl Exec {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             git: GitInfo { version, semver },
+            _scratch_lock: scratch_lock,
         }))
     }
 
@@ -199,6 +203,123 @@ impl Exec {
     }
 }
 
+/// An exclusive `flock` on `<scratch_dir>/<instance>.lock`, released when the process exits
+/// (however it exits: the kernel drops the lock with the file descriptor).
+#[derive(Debug)]
+struct ScratchLock(#[allow(dead_code)] std::fs::File);
+
+const LOCK_SUFFIX: &str = ".lock";
+
+/// Take `<root>/<instance>` for this process and delete what dead processes left behind.
+///
+/// Scratch holds whole packs and quarantines, and a crash (or `docker kill`) skips every `Drop`
+/// that would remove them, so cleanup has to happen at startup. Several instances may share
+/// `root` (one volume, several containers), so ownership is a lock, not a guess:
+///
+/// - `<instance>.lock` is held exclusively while the instance runs. If another live process
+///   holds it, startup fails: two processes with one `instance_name` would also collide in
+///   walgit's writer identity and quarantine tokens.
+/// - Our own `<instance>/` is emptied: whatever is in it belongs to a previous run.
+/// - Any other `<name>/` whose `<name>.lock` we can take belongs to a dead instance: removed
+///   while holding its lock, so it cannot restart into a half-deleted directory. Lock files are
+///   left in place (unlinking one would race with a process that has it open).
+/// - Anything else directly under `root` (from versions before per-instance directories) is
+///   removed.
+fn claim_scratch(root: &Path, instance: &str) -> anyhow::Result<(PathBuf, ScratchLock)> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("creating scratch_dir {}", root.display()))?;
+    let root = std::fs::canonicalize(root)?;
+    let lock = try_lock(&root, instance)?.with_context(|| {
+        format!(
+            "scratch_dir {} is in use by another live process with instance_name {instance:?}; \
+             instance_name must be unique per process",
+            root.display()
+        )
+    })?;
+    let own = root.join(instance);
+    let mut removed = 0usize;
+    if own.exists() {
+        removed += remove_children(&own)?;
+    } else {
+        std::fs::create_dir(&own).with_context(|| format!("creating {}", own.display()))?;
+    }
+
+    let mut entries: Vec<_> = std::fs::read_dir(&root)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    for name in &entries {
+        if name == instance || name.strip_suffix(LOCK_SUFFIX) == Some(instance) {
+            continue;
+        }
+        if let Some(other) = name.strip_suffix(LOCK_SUFFIX) {
+            // Another instance's lock: if we can take it, that instance is dead.
+            if let Some(dead) = try_lock(&root, other)? {
+                let dir = root.join(other);
+                if dir.exists() {
+                    removed += remove_path(&dir)?;
+                    tracing::info!(instance = other, "removed scratch of a dead instance");
+                }
+                drop(dead);
+            }
+            continue;
+        }
+        if entries.contains(&format!("{name}{LOCK_SUFFIX}")) {
+            continue; // an instance directory, handled through its lock above
+        }
+        removed += remove_path(&root.join(name))?;
+    }
+    if removed > 0 {
+        tracing::info!(removed, dir = %root.display(), "removed leftover scratch files");
+    }
+    Ok((own, lock))
+}
+
+/// `Some(lock)` if `<root>/<name>.lock` was free, `None` if a live process holds it.
+fn try_lock(root: &Path, name: &str) -> anyhow::Result<Option<ScratchLock>> {
+    use rustix::fs::{FlockOperation, flock};
+    let path = root.join(format!("{name}{LOCK_SUFFIX}"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(ScratchLock(file))),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
+/// Remove everything inside `dir`; returns how many entries were removed.
+fn remove_children(dir: &Path) -> anyhow::Result<usize> {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir)? {
+        n += remove_path(&entry?.path())?;
+    }
+    Ok(n)
+}
+
+fn remove_path(path: &Path) -> anyhow::Result<usize> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let result = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => Ok(1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
 fn resolve(bin: &Path, path: &OsStr) -> Option<PathBuf> {
     if bin.components().count() > 1 {
         return bin.is_file().then(|| bin.to_path_buf());
@@ -225,5 +346,40 @@ mod tests {
         assert_eq!(parse_semver("2.54.0 (Apple Git-157)"), (2, 54));
         assert_eq!(parse_semver("2.47.1"), (2, 47));
         assert_eq!(parse_semver(""), (0, 0));
+    }
+
+    /// What a crash leaves behind: files in our own directory, a dead instance's directory,
+    /// and files from before per-instance directories. A live instance's directory is kept.
+    #[test]
+    fn startup_removes_leftovers_but_not_live_instances() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::create_dir_all(r.join("me/scratch-old/objects")).unwrap();
+        std::fs::write(r.join("me/tmp-pack"), b"x").unwrap();
+        std::fs::create_dir_all(r.join("dead/scratch-1")).unwrap();
+        std::fs::write(r.join("dead.lock"), b"").unwrap();
+        std::fs::create_dir_all(r.join("scratch-legacy")).unwrap();
+        std::fs::write(r.join("legacy-file"), b"x").unwrap();
+        let (live_dir, live) = claim_scratch(r, "live").unwrap();
+        std::fs::write(live_dir.join("in-flight"), b"x").unwrap();
+
+        let (me_dir, _me) = claim_scratch(r, "me").unwrap();
+
+        assert!(std::fs::read_dir(&me_dir).unwrap().next().is_none());
+        assert!(!r.join("dead").exists());
+        assert!(!r.join("scratch-legacy").exists());
+        assert!(!r.join("legacy-file").exists());
+        assert!(
+            live_dir.join("in-flight").exists(),
+            "a live instance's scratch was removed"
+        );
+
+        // A second process with a live instance's name is refused.
+        let err = claim_scratch(r, "live").unwrap_err().to_string();
+        assert!(err.contains("in use by another live process"), "{err}");
+        drop(live);
+        // Once it is gone, its name can be claimed again (and its leftovers are cleared).
+        let (dir, _again) = claim_scratch(r, "live").unwrap();
+        assert!(!dir.join("in-flight").exists());
     }
 }

@@ -39,7 +39,7 @@ pub fn walgit_config(cache: &Path) -> walgit_config::Config {
 pub fn exec(dir: &Path) -> Arc<walgit_gitaly::exec::Exec> {
     let mut cfg = walgit_gitaly::exec::ProcessConfig::new(dir.join("scratch"));
     cfg.path = std::env::var("PATH").unwrap();
-    walgit_gitaly::exec::Exec::new(&cfg).unwrap()
+    walgit_gitaly::exec::Exec::new(&cfg, "test").unwrap()
 }
 
 pub async fn start() -> TestServer {
