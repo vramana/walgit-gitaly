@@ -1825,6 +1825,211 @@ async fn start_two() -> TwoStorages {
     }
 }
 
+/// GitLab moving a project onto walgit: the source storage is served by another Gitaly
+/// (here another walgit-gitaly with a token), reached through `gitaly-servers` metadata.
+/// Every ref comes across, including the ones upload-pack hides (keep-around, remotes, tmp),
+/// with HEAD and custom hooks; a second run mirrors changes and deletions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicate_repository_from_another_gitaly() {
+    const TOKEN: &str = "source-secret";
+    let source = common::start_storage("default", Some(TOKEN)).await;
+    let target = common::start_storage("walgit", None).await;
+    let path = hashed_path("replicate-remote");
+    seed(
+        &source,
+        &path,
+        r#"
+echo a > a && git add a && git commit -q -m one
+git branch feature
+echo b > b && git add b && git commit -q -m two
+git tag light HEAD~1
+git tag -a -m annotated v1.0
+git update-ref refs/merge-requests/1/head HEAD~1
+git update-ref refs/pipelines/7 HEAD
+git update-ref refs/environments/9 HEAD
+echo k > k && git add k && git commit -q -m kept
+git update-ref refs/keep-around/$(git rev-parse HEAD) HEAD
+git update-ref refs/tmp/scratch HEAD
+git update-ref refs/remotes/origin/old HEAD~1
+git reset -q --hard HEAD~1
+"#,
+    )
+    .await;
+
+    let auth = |mut req: tonic::Request<()>| {
+        req.metadata_mut().insert(
+            "authorization",
+            walgit_gitaly::auth::bearer(TOKEN).parse().unwrap(),
+        );
+        Ok(req)
+    };
+    let channel = Channel::from_shared(source.url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut src = RepositoryServiceClient::with_interceptor(channel, auth);
+    let hooks_dir = tempfile::tempdir().unwrap();
+    std::fs::write(hooks_dir.path().join("pre-receive"), "#!/bin/sh\n").unwrap();
+    let tarball = std::process::Command::new("tar")
+        .args(["-cf", "-", "pre-receive"])
+        .current_dir(hooks_dir.path())
+        .output()
+        .unwrap()
+        .stdout;
+    src.set_custom_hooks(tokio_stream::iter(vec![SetCustomHooksRequest {
+        repository: Some(repo(&path)),
+        data: tarball.clone(),
+    }]))
+    .await
+    .unwrap();
+
+    let servers = format!(
+        r#"{{"default":{{"address":"{}","token":"{TOKEN}"}}}}"#,
+        source.url.replace("http://", "tcp://")
+    );
+    let mut target_repo = repo(&path);
+    target_repo.storage_name = "walgit".into();
+    let replicate = |source_repo: Repository| {
+        let mut req = tonic::Request::new(ReplicateRepositoryRequest {
+            repository: Some(target_repo.clone()),
+            source: Some(source_repo),
+        });
+        use base64::Engine;
+        req.metadata_mut().insert(
+            "gitaly-servers",
+            base64::engine::general_purpose::STANDARD
+                .encode(&servers)
+                .parse()
+                .unwrap(),
+        );
+        req
+    };
+    let mut c = client(&target).await;
+    let refs_of = |state: Arc<AppState>, r: Repository| async move {
+        let open = state.open(Some(&r)).await.unwrap();
+        open.read(|dir| async move {
+            let out = walgit_gitaly::git::run(
+                &dir,
+                ["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+            .await?;
+            let head = walgit_gitaly::git::run(&dir, ["symbolic-ref", "HEAD"]).await?;
+            Ok(format!(
+                "{}HEAD -> {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&head).trim()
+            ))
+        })
+        .await
+        .unwrap()
+    };
+
+    c.replicate_repository(replicate(repo(&path)))
+        .await
+        .unwrap();
+    let want = refs_of(source.state.clone(), repo(&path)).await;
+    for hidden in [
+        "refs/keep-around/",
+        "refs/tmp/scratch",
+        "refs/remotes/origin/old",
+        "refs/merge-requests/1/head",
+        "refs/pipelines/7",
+        "refs/environments/9",
+        "refs/tags/v1.0",
+    ] {
+        assert!(want.contains(hidden), "seed lacks {hidden}: {want}");
+    }
+    assert_eq!(
+        refs_of(target.state.clone(), target_repo.clone()).await,
+        want
+    );
+    let fsck = c
+        .fsck(FsckRequest {
+            repository: Some(target_repo.clone()),
+            repo_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        fsck.error.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&fsck.error)
+    );
+    let hooks = collect(
+        c.get_custom_hooks(GetCustomHooksRequest {
+            repository: Some(target_repo.clone()),
+        })
+        .await
+        .unwrap()
+        .into_inner(),
+        |m| m.data,
+    )
+    .await;
+    assert_eq!(hooks, tarball);
+
+    // The source moves on: new commits, a deleted branch, another default branch.
+    seed(
+        &source,
+        &path,
+        r#"
+echo c > c && git add c && git commit -q -m three
+git branch next
+"#,
+    )
+    .await;
+    let mut src_refs =
+        gitaly_proto::repository_service_client::RepositoryServiceClient::with_interceptor(
+            Channel::from_shared(source.url.clone())
+                .unwrap()
+                .connect()
+                .await
+                .unwrap(),
+            auth,
+        );
+    for (r, rev) in [
+        (
+            "refs/heads/feature",
+            "0000000000000000000000000000000000000000",
+        ),
+        ("HEAD", "refs/heads/next"),
+    ] {
+        src_refs
+            .write_ref(WriteRefRequest {
+                repository: Some(repo(&path)),
+                r#ref: r.as_bytes().to_vec(),
+                revision: rev.as_bytes().to_vec(),
+                old_revision: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    c.replicate_repository(replicate(repo(&path)))
+        .await
+        .unwrap();
+    let want = refs_of(source.state.clone(), repo(&path)).await;
+    assert!(!want.contains("refs/heads/feature") && want.contains("HEAD -> refs/heads/next"));
+    assert_eq!(
+        refs_of(target.state.clone(), target_repo.clone()).await,
+        want
+    );
+
+    // A missing source repository, and a source storage nobody named.
+    let err = c
+        .replicate_repository(replicate(repo(&hashed_path("nope"))))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound, "{err:?}");
+    let mut nowhere = repo(&path);
+    nowhere.storage_name = "elsewhere".into();
+    let err = c
+        .replicate_repository(replicate(nowhere))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+}
+
 #[tokio::test]
 async fn replicate_repository() {
     let server = start_two().await;

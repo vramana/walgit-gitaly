@@ -143,6 +143,14 @@ impl Exec {
         cmd
     }
 
+    /// `tar`, never adding macOS AppleDouble (`._*`) entries for extended attributes (bsdtar
+    /// does by default; a Gitaly extracting a snapshot would take them for refs and packs).
+    pub fn tar(&self) -> Command {
+        let mut cmd = self.command("tar");
+        cmd.env("COPYFILE_DISABLE", "1");
+        cmd
+    }
+
     /// Blocking variant of [`command`](Self::command), for pipelines run on a blocking thread.
     pub fn std_command(&self, program: impl AsRef<OsStr>) -> std::process::Command {
         let mut cmd = std::process::Command::new(program);

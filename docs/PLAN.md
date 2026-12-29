@@ -79,12 +79,25 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
 - **Hooks**: `gitlab.rs` calls `/internal/allowed` + `/internal/pre_receive` before the CAS and
   `/internal/post_receive` after it, as Gitaly's hooks do.
 - **Auth**: Gitaly v2 tokens (HMAC-SHA256 over the timestamp, ±30 s); health check exempt.
+- **Moving projects on and off walgit** (`ReplicateRepository`, `repository_replicate.rs`):
+  a source storage this server does not have is reached through `gitaly-servers` metadata
+  (`tcp://` and `unix:`; `tls://` not yet). All refs come from the source's `ListRefs`
+  (keep-around, tmp and remotes included, which upload-pack hides); objects are fetched by id
+  with `git fetch` over a loopback smart-HTTP proxy to the source's
+  `PostUploadPackWithSidechannel`; refs, prunes and HEAD land in one publish; custom hooks
+  follow. The other way, a real Gitaly replicates from us with `GetSnapshot`, `GetConfig`
+  (a fresh bare-repo config: walgit keeps none), upload-pack and `GetCustomHooks`. Both
+  directions, and matching `CalculateChecksum`, are tested against Gitaly v19.6.3 by
+  `scripts/gitaly-interop.sh`.
+- **Scratch ownership**: `<scratch_dir>/<instance_name>/`, held by an `flock` on
+  `<instance_name>.lock`; startup clears its own leftovers and those of dead instances.
 
 ## State (all of it)
 - **Object store** (source of truth): each repository's WAL under `repos/<owner>/<name>/`
   (walgit), plus the sidecar objects in `src/sidecar.rs` (custom hooks tarball, pool link).
 - **Cache dirs** (`[storage.walgit.cache] dir`): disposable materialized copies; wipe freely.
-- **Scratch dir** (`[process] scratch_dir`): scratch repos and quarantines of in-flight writes.
+- **Scratch dir** (`[process] scratch_dir`): scratch repos and quarantines of in-flight writes,
+  per instance; leftovers of crashed processes are removed at the next startup.
 - **Memory** (`AppState`): open repository handles (walgit `Registry`), and the quarantine
   registry. Quarantine tokens are bound to the issuing `instance_name`, so GitLab's `/allowed`
   callbacks must reach the instance handling the push: one walgit-gitaly address per storage.

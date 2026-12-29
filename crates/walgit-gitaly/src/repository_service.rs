@@ -1217,6 +1217,23 @@ impl RepositoryService for Service {
         Ok(Response::new(stream))
     }
 
+    /// Gitaly streams the repository's `config` file. walgit keeps no per-repository git
+    /// config (the cache's own settings are not the repository's), so this is the config a
+    /// fresh bare repository of the same object format has. A Gitaly replicating from here
+    /// (`ReplicateRepository`, the way back off walgit) installs it as the replica's config.
+    async fn get_config(
+        &self,
+        request: Request<GetConfigRequest>,
+    ) -> Result<Response<BoxStream<GetConfigResponse>>, Status> {
+        let open = self.open(request.get_ref().repository.as_ref()).await?;
+        let data = repository_config(open.handle.local().object_format()).into_bytes();
+        let (tx, stream) = channel();
+        tokio::spawn(async move {
+            let _ = send_bytes(&tx, &data, false, |data| GetConfigResponse { data }).await;
+        });
+        Ok(Response::new(stream))
+    }
+
     async fn remove_repository(
         &self,
         request: Request<RemoveRepositoryRequest>,
@@ -1230,6 +1247,7 @@ impl RepositoryService for Service {
         &self,
         request: Request<ReplicateRepositoryRequest>,
     ) -> Result<Response<ReplicateRepositoryResponse>, Status> {
+        let md = request.metadata().clone();
         let req = request.into_inner();
         let target = self.state.resolve(req.repository.as_ref())?;
         let source_msg = req
@@ -1240,6 +1258,12 @@ impl RepositoryService for Service {
             == Some(source_msg.storage_name.as_str())
         {
             return Err(invalid("repository and source have the same storage"));
+        }
+        if !self.state.storages.contains_key(&source_msg.storage_name) {
+            // A storage served by another Gitaly (a project moving onto walgit).
+            let hooks = crate::repository_replicate::from_remote(&md, source_msg, &target).await?;
+            store_custom_hooks(&target.open().await?, hooks).await?;
+            return Ok(Response::new(ReplicateRepositoryResponse {}));
         }
         let source_ref = self.state.resolve(Some(source_msg))?;
         if !source_ref.exists().await? {
@@ -1414,7 +1438,7 @@ async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status
             .await
             .map_err(|e| Status::internal(format!("setting custom hooks: {e}")));
     }
-    let mut check = open.r.exec.command("tar");
+    let mut check = open.r.exec.tar();
     check
         .args(["-tf", "-"])
         .stdin(std::process::Stdio::piped())
@@ -1562,7 +1586,7 @@ async fn snapshot(
             args.push(entry.into());
         }
     }
-    let mut cmd = open.r.exec.command("tar");
+    let mut cmd = open.r.exec.tar();
     cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -1618,7 +1642,7 @@ async fn extract_snapshot(
     tokio::fs::create_dir_all(dest)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
-    let mut tar = exec.command("tar");
+    let mut tar = exec.tar();
     tar.arg("-C")
         .arg(dest)
         .args(["-xf", "-"])
@@ -1654,6 +1678,16 @@ async fn extract_snapshot(
         )));
     }
     Ok(())
+}
+
+/// The git config of a bare repository with `format`, as `git init --bare` writes it.
+fn repository_config(format: walgit_git::ObjectFormat) -> String {
+    match format {
+        walgit_git::ObjectFormat::Sha1 => {
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n".to_owned()
+        }
+        walgit_git::ObjectFormat::Sha256 => "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n".to_owned(),
+    }
 }
 
 /// Gitaly v19.6.3 `templateFsckConfiguration("fsck")` (internal/git/gitcmd/command_description.go).

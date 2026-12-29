@@ -47,11 +47,21 @@ pub async fn start() -> TestServer {
 }
 
 pub async fn start_with_token(token: Option<&str>) -> TestServer {
+    start_storage(STORAGE, token).await
+}
+
+/// A server whose only storage is named `storage`.
+pub async fn start_storage(storage: &str, token: Option<&str>) -> TestServer {
+    start_storage_at(storage, token, "127.0.0.1:0").await
+}
+
+/// [`start_storage`] listening on `bind` (e.g. `0.0.0.0:0` for a peer in a container).
+pub async fn start_storage_at(storage: &str, token: Option<&str>, bind: &str) -> TestServer {
     let cache = tempfile::tempdir().unwrap();
     let store = walgit_store::memory::MemoryStore::shared();
-    let storage = Storage::new(STORAGE, store, walgit_config(cache.path()));
+    let storage_cfg = Storage::new(storage, store, walgit_config(cache.path()));
     let mut storages = BTreeMap::new();
-    storages.insert(STORAGE.to_owned(), Arc::new(storage));
+    storages.insert(storage.to_owned(), Arc::new(storage_cfg));
     let state = Arc::new(AppState::new(
         "test".into(),
         storages,
@@ -60,7 +70,7 @@ pub async fn start_with_token(token: Option<&str>) -> TestServer {
         walgit_gitaly::gitlab::Hooks::disabled(),
     ));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(walgit_gitaly::serve(
         state.clone(),
@@ -112,6 +122,15 @@ pub fn repo(relative_path: &str) -> Repository {
     }
 }
 
+/// [`repo`] on `server`'s first storage (the only one, for [`start_storage`] servers).
+pub fn repo_on(server: &TestServer, relative_path: &str) -> Repository {
+    let mut r = repo(relative_path);
+    if let Some(name) = server.state.storages.keys().next() {
+        r.storage_name = name.clone();
+    }
+    r
+}
+
 /// A fresh hashed-style relative path.
 pub fn hashed_path(seed: &str) -> String {
     use sha2::Digest;
@@ -121,7 +140,10 @@ pub fn hashed_path(seed: &str) -> String {
 
 /// Create a repository directly through walgit (independent of RepositoryService).
 pub async fn create_repo(server: &TestServer, relative_path: &str) {
-    let r = server.state.resolve(Some(&repo(relative_path))).unwrap();
+    let r = server
+        .state
+        .resolve(Some(&repo_on(server, relative_path)))
+        .unwrap();
     r.storage
         .registry
         .create(&r.id, walgit_git::ObjectFormat::Sha1)
@@ -157,7 +179,10 @@ pub async fn seed(server: &TestServer, relative_path: &str, script: &str) -> Vec
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let r = server.state.resolve(Some(&repo(relative_path))).unwrap();
+    let r = server
+        .state
+        .resolve(Some(&repo_on(server, relative_path)))
+        .unwrap();
     if !r.exists().await.unwrap() {
         create_repo(server, relative_path).await;
     }

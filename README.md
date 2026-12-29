@@ -36,6 +36,12 @@ grpcurl -plaintext -import-path proto/gitaly -proto server.proto \
   localhost:8075 gitaly.ServerService/ServerInfo
 ```
 
+Replication against a real Gitaly v19.6.3, both directions (needs docker; throwaway container):
+
+```sh
+scripts/gitaly-interop.sh
+```
+
 Update the Gitaly protos to match your GitLab version:
 
 ```sh
