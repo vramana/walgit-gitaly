@@ -23,7 +23,8 @@ secret_file = "/etc/gitlab/gitlab-secrets/.gitlab_shell_secret"
 [process]
 # Scratch repositories, push quarantines and temp files (whole packs land here).
 scratch_dir = "/var/cache/walgit-gitaly/scratch"
-git_bin = "/usr/bin/git"
+# Resolved on `path` below when not absolute.
+git_bin = "git"
 path = "/usr/local/bin:/usr/bin:/bin"
 
 # Only for commands that contact remote repositories (mirrors, imports).

@@ -42,6 +42,23 @@ Update the Gitaly protos to match your GitLab version:
 scripts/update-gitaly-proto.sh v19.6.3
 ```
 
+## Container image
+
+`ghcr.io/vramana/walgit-gitaly` is built by `.github/workflows/image.yml` for linux/amd64 and
+linux/arm64 (`latest` from `main`, plus `sha-<short>` and `v*` tags). It bundles git built from
+source (>= 2.51 is needed for every RPC; Debian ships 2.47).
+
+```sh
+docker run -d -p 8075:8075 \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+  -v ./walgit-gitaly.toml:/etc/walgit-gitaly/walgit-gitaly.toml:ro \
+  -v walgit-gitaly-cache:/var/cache/walgit-gitaly \
+  ghcr.io/vramana/walgit-gitaly:latest
+```
+
+Start from `walgit-gitaly.example.toml`. The cache volume is disposable; the bucket holds all
+durable state. Build locally with `docker build -t walgit-gitaly .` (needs the submodule).
+
 ## License
 
 MIT. Gitaly's `.proto` files are MIT-licensed by GitLab Inc.

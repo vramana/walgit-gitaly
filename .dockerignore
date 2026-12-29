@@ -1,0 +1,8 @@
+target
+**/target
+.claude
+.git
+vendor/walgit/.git
+vendor/walgit/web
+vendor/walgit/site
+crates/walgit-gitaly/tests/go_interop/interop
