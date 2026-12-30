@@ -155,9 +155,12 @@ impl Remote {
             prefix: prefix.clone(),
         });
         let task = tokio::spawn(async move {
+            // Connections live in this task: dropping the Loopback aborts them all.
+            let mut conns = tokio::task::JoinSet::new();
             while let Ok((tcp, _)) = listener.accept().await {
+                while conns.try_join_next().is_some() {}
                 let ctx = ctx.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let svc = hyper::service::service_fn(move |req| {
                         let ctx = ctx.clone();
                         async move { Ok::<_, Infallible>(ctx.handle(req).await) }
@@ -187,6 +190,15 @@ impl Remote {
         if let Ok(mut w) = self.waiters.waiting.lock() {
             w.remove(&id);
         }
+    }
+}
+
+/// A task that is aborted when this is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -393,11 +405,14 @@ impl Shim {
             req.metadata_mut().insert("gitaly-sidechannel-id", v);
         }
         let mut client = SmartHttpServiceClient::new(self.remote.channel());
-        let mut rpc =
-            tokio::spawn(async move { client.post_upload_pack_with_sidechannel(req).await });
+        // Owned by whoever is waiting for it: dropping it cancels the call, which ends the
+        // peer's upload-pack.
+        let mut rpc = AbortOnDrop(tokio::spawn(async move {
+            client.post_upload_pack_with_sidechannel(req).await
+        }));
         let stream = tokio::select! {
             s = side => s.ok(),
-            r = &mut rpc => {
+            r = &mut rpc.0 => {
                 self.remote.unregister(id);
                 let msg = match r {
                     Ok(Ok(_)) => "upload-pack finished without opening a sidechannel".to_owned(),
@@ -411,22 +426,21 @@ impl Shim {
         let Some(stream) = stream else {
             return error(502, "sidechannel closed before it was accepted");
         };
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        tokio::spawn(async move {
-            if write_framed(&mut wr, &body).await.is_ok() {
-                let _ = wr.write_all(b"0000").await;
-                let _ = wr.flush().await;
-            }
-            // Keep the write half open until the RPC ends: closing it early resets the stream.
-            match rpc.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!(error = %e.message(), "remote upload-pack failed"),
-                Err(e) => tracing::warn!(error = %e, "remote upload-pack task failed"),
-            }
-            drop(wr);
-        });
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
-        tokio::spawn(async move {
+        // One task owns the sidechannel and the call. The response body owns the task: when
+        // git (or the whole ReplicateRepository) goes away mid-transfer, the body is dropped,
+        // the task is aborted, and with it the sidechannel and the call.
+        let pump = AbortOnDrop(tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let sent = async {
+                write_framed(&mut wr, &body).await?;
+                wr.write_all(b"0000").await?;
+                wr.flush().await
+            };
+            if let Err(e) = sent.await {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match rd.read(&mut buf).await {
@@ -434,17 +448,30 @@ impl Shim {
                     Ok(n) => {
                         let frame = Frame::data(Bytes::copy_from_slice(&buf[..n]));
                         if tx.send(Ok(frame)).await.is_err() {
-                            break;
+                            return;
                         }
                     }
                     Err(e) => {
                         let _ = tx.send(Err(e)).await;
-                        break;
+                        return;
                     }
                 }
             }
-        });
-        let body = StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed();
+            match (&mut rpc.0).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e.message(), "remote upload-pack failed"),
+                Err(e) => tracing::warn!(error = %e, "remote upload-pack task failed"),
+            }
+            drop((rd, wr));
+        }));
+        let rx = tokio_stream::StreamExt::map(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            move |frame| {
+                let _owner = &pump;
+                frame
+            },
+        );
+        let body = StreamBody::new(rx).boxed();
         reply(200, "application/x-git-upload-pack-result", body)
     }
 }

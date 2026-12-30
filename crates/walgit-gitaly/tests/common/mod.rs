@@ -84,6 +84,31 @@ pub async fn start_storage_at(storage: &str, token: Option<&str>, bind: &str) ->
     }
 }
 
+/// A server with one prepared storage; `cache` is kept alive with it.
+pub async fn start_with_storage(storage: Storage, cache: tempfile::TempDir) -> TestServer {
+    let mut storages = BTreeMap::new();
+    storages.insert(storage.name.clone(), Arc::new(storage));
+    let state = Arc::new(AppState::new(
+        "test".into(),
+        storages,
+        exec(cache.path()),
+        None,
+        walgit_gitaly::gitlab::Hooks::disabled(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(walgit_gitaly::serve(
+        state.clone(),
+        listener,
+        std::future::pending(),
+    ));
+    TestServer {
+        url: format!("http://{addr}"),
+        state,
+        _cache: cache,
+    }
+}
+
 /// Another server over `server`'s buckets with an empty cache: a wiped cache volume, or a
 /// fresh replica. Repositories are only in the object store until something syncs them.
 pub async fn cold(server: &TestServer) -> TestServer {

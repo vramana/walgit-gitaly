@@ -9,8 +9,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::Status;
+use walgit_git::{IngestOptions, IngestedPack, LocalRepo};
 use walgit_proto::v1::{RefTransaction, RefUpdate};
 use walgit_wal::{PublishResult, RefError};
 
@@ -113,28 +116,123 @@ impl Scratch {
             .collect())
     }
 
-    /// Pack the scratch repository's own objects (`None` when there are none).
-    async fn pack(&self) -> Result<Option<Vec<u8>>, Status> {
+    /// Hand the scratch repository's own objects to `local` as one ingested pack (`None` when
+    /// there are none), without ever holding pack data in memory.
+    ///
+    /// When everything new is already one pack on disk (what `git fetch`, `index-pack` and
+    /// `clone` leave), that file is streamed in as it is. Otherwise (loose objects, several
+    /// packs) `pack-objects` is piped straight into the ingest.
+    async fn ingest(&self, local: &LocalRepo) -> Result<Option<IngestedPack>, Status> {
+        let opts = IngestOptions {
+            fsck: false,
+            max_bytes: None,
+            thin: false,
+        };
+        let objects = self.repo.join("objects");
+        let packs = own_packs(&objects.join("pack"))?;
+        if !has_loose_objects(&objects)? {
+            match packs.as_slice() {
+                [] => return Ok(None),
+                [pack] => {
+                    let file = tokio::fs::File::open(pack).await.map_err(|e| {
+                        Status::internal(format!("opening {}: {e}", pack.display()))
+                    })?;
+                    return local
+                        .ingest_pack(file, opts)
+                        .await
+                        .map_err(|e| Status::internal(format!("ingest: {e}")));
+                }
+                _ => {}
+            }
+        }
         let ids = self.new_objects().await?;
         if ids.is_empty() {
             return Ok(None);
         }
-        let mut input = ids.join("\n");
-        input.push('\n');
-        let out = git::run_raw(
+        let mut cmd = git::command(
             &self.git,
-            ["pack-objects", "--stdout", "--quiet"],
-            Some(input.as_bytes()),
-        )
-        .await?;
-        if !out.success() {
+            [
+                "-c",
+                "pack.windowMemory=100m",
+                "pack-objects",
+                "--stdout",
+                "--quiet",
+            ],
+        );
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Status::internal(format!("spawning pack-objects: {e}")))?;
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(Status::internal("pack-objects: missing pipes"));
+        };
+        let feed = tokio::spawn(async move {
+            for id in ids {
+                if stdin.write_all(id.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+        let errors = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        });
+        let ingested = local.ingest_pack(stdout, opts).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| Status::internal(format!("waiting for pack-objects: {e}")))?;
+        let _ = feed.await;
+        let stderr = errors.await.unwrap_or_default();
+        if !status.success() {
             return Err(Status::internal(format!(
                 "pack-objects: {}",
-                out.stderr_str()
+                String::from_utf8_lossy(&stderr).trim()
             )));
         }
-        Ok(Some(out.stdout))
+        ingested.map_err(|e| Status::internal(format!("ingest: {e}")))
     }
+}
+
+/// `*.pack` files directly in `dir` (none if it does not exist).
+fn own_packs(dir: &Path) -> Result<Vec<PathBuf>, Status> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Status::internal(format!("listing {}: {e}", dir.display()))),
+    };
+    let mut packs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+        .collect();
+    packs.sort();
+    Ok(packs)
+}
+
+/// Whether `objects` holds any loose object (`objects/xx/...`).
+fn has_loose_objects(objects: &Path) -> Result<bool, Status> {
+    let entries = std::fs::read_dir(objects)
+        .map_err(|e| Status::internal(format!("listing {}: {e}", objects.display())))?;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() == 2
+            && name.bytes().all(|b| b.is_ascii_hexdigit())
+            && std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.next().is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A ref update: `old` = expected current value (`None` = don't check, all-zero = must not
@@ -216,24 +314,11 @@ pub async fn publish(
             .map_err(|e| PublishError::Other(Status::invalid_argument(e.to_string())))?;
     }
 
-    let pack = match scratch {
-        Some(s) => s.pack().await.map_err(PublishError::Other)?,
-        None => None,
-    };
-    let ingested = match pack {
-        Some(bytes) => repo
-            .handle
-            .local()
-            .ingest_pack(
-                std::io::Cursor::new(bytes),
-                walgit_git::IngestOptions {
-                    fsck: false,
-                    max_bytes: None,
-                    thin: false,
-                },
-            )
+    let ingested = match scratch {
+        Some(s) => s
+            .ingest(repo.handle.local())
             .await
-            .map_err(|e| PublishError::Other(Status::internal(format!("ingest: {e}"))))?,
+            .map_err(PublishError::Other)?,
         None => None,
     };
     repo.handle.local().fill_peeled(&mut txn);

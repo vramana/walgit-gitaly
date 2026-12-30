@@ -42,6 +42,12 @@ Replication against a real Gitaly v19.6.3, both directions (needs docker; throwa
 scripts/gitaly-interop.sh
 ```
 
+Memory while publishing a 512 MiB pack to a real S3 API (throwaway rustfs container):
+
+```sh
+scripts/s3-memory.sh
+```
+
 Update the Gitaly protos to match your GitLab version:
 
 ```sh

@@ -247,14 +247,44 @@ where
             WalError::AlreadyExists => already_exists(what),
             other => wal_status(other),
         })?;
+    // Until `populate` succeeds the new repository is half made: remove it on failure, and
+    // also when this future is dropped (the caller went away mid-copy), from a spawned task.
+    let mut guard = RemoveUnlessDone {
+        target: Some(target.clone()),
+    };
     let open = target.open().await?;
     match populate(open).await {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            guard.target = None;
+            Ok(())
+        }
         Err(e) => {
-            if let Err(del) = target.storage.registry.delete(&target.id).await {
-                tracing::warn!(repo = %target.id, error = %del, "removing half-created repository");
-            }
+            guard.target = None;
+            remove_half_created(target).await;
             Err(e)
+        }
+    }
+}
+
+async fn remove_half_created(target: &RepoRef) {
+    if let Err(del) = target.storage.registry.delete(&target.id).await {
+        tracing::warn!(repo = %target.id, error = %del, "removing half-created repository");
+    }
+}
+
+/// Removes the repository when dropped while still holding it.
+struct RemoveUnlessDone {
+    target: Option<RepoRef>,
+}
+
+impl Drop for RemoveUnlessDone {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            tracing::warn!(repo = %target.id, "request cancelled: removing half-created repository");
+
+            rt.spawn(async move { remove_half_created(&target).await });
         }
     }
 }

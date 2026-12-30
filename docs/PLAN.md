@@ -89,6 +89,15 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
   (a fresh bare-repo config: walgit keeps none), upload-pack and `GetCustomHooks`. Both
   directions, and matching `CalculateChecksum`, are tested against Gitaly v19.6.3 by
   `scripts/gitaly-interop.sh`.
+- **Publishing streams**: a scratch repository's new objects reach walgit without being held in
+  memory: a single pack on disk (what `git fetch`/`clone` leave) is ingested as is, otherwise
+  `pack-objects` is piped into the ingest; walgit uploads from the file (striped parts above
+  256 MiB). Resident memory stays flat with repository size (`scripts/s3-memory.sh`).
+- **Refs-only reads** (`OpenRepo::read_refs`) may run before any pack is local (cold cache):
+  only git commands that read no objects belong there; checksums come from walgit's ref
+  snapshot. `tests/cold_cache.rs` covers each caller.
+- **Cancelled creates**: a repository created by a request that is cancelled before it is
+  populated is removed (drop guard in `repository_import::create_repo`).
 - **Scratch ownership**: `<scratch_dir>/<instance_name>/`, held by an `flock` on
   `<instance_name>.lock`; startup clears its own leftovers and those of dead instances.
 
