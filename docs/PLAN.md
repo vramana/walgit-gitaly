@@ -116,8 +116,15 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
   and `hooks` have no defaults; git features are probed once (`exec::GitInfo`), not tried.
 
 ## Open questions
-- Hetzner Object Storage must honour conditional PUT (`If-None-Match: *`, `If-Match`) or the
-  manifest CAS is unsafe. Run `vendor/walgit/crates/walgit-store/tests/contract.rs` against it.
+- ~~Hetzner Object Storage must honour conditional PUT~~ Answered (nbg1, 2026-12): 20-way
+  races of `If-Match` and of `If-None-Match: *` PUTs have exactly one winner, whose content is
+  stored. Two quirks, both handled in walgit's `s3.rs` with tests: `If-Match` must carry the
+  bare ETag (the quoted form always 412s), and losers often get `500 UnknownError` instead of
+  412, so ambiguous conditional PUTs are settled by re-reading the object.
+  Not relied on (nothing to check on Hetzner): conditional multipart completion and compose.
+  Multipart is used only for unconditional overwrites; S3 compose is not used by pack uploads.
+  Open: a pack is uploaded as one `If-None-Match: *` PUT, so packs above the provider's
+  single-PUT limit (5 GiB on AWS) cannot be published.
 - Which GitLab feature flags assume local filesystem access to repositories (none should, since
   GitLab 14 removed NFS/rugged paths — verify).
 - Concurrency: GitLab may issue reads during a receive; walgit's manifest CAS should cover this,
