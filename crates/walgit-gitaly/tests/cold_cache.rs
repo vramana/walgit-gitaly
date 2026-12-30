@@ -323,3 +323,61 @@ async fn replicate_repository_into_a_cold_target() {
         checksum_of(source.url.clone(), repo(&path)).await
     );
 }
+
+/// One commit pushed to several branches at once: the pushes carry identical packs and may
+/// be committed in one batch. The manifest must list the pack once, or a cold sync downloads
+/// it twice into the same place and the first reads fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_commit_pushed_to_many_branches_at_once() {
+    let warm = common::start().await;
+    let path = hashed_path("same-pack-many-branches");
+    seed(&warm, &path, "git commit -q --allow-empty -m base\n").await;
+    let pushes = (0..8).map(|i| {
+        let (warm, path) = (&warm, path.clone());
+        async move {
+            seed(
+                warm,
+                &path,
+                &format!(
+                    "echo same > f && git add f && git commit -q -m same\ngit checkout -q -b b{i}\ngit branch -q -D main\n"
+                ),
+            )
+            .await
+        }
+    });
+    futures::future::join_all(pushes).await;
+
+    let open = warm.state.open(Some(&repo(&path))).await.unwrap();
+    let packs: Vec<String> = open
+        .handle
+        .manifest()
+        .packs
+        .iter()
+        .map(|p| p.checksum.clone())
+        .collect();
+    let mut unique = packs.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        packs.len(),
+        unique.len(),
+        "a pack is listed twice: {packs:?}"
+    );
+
+    let cold = common::cold(&warm).await;
+    let fsck = RepositoryServiceClient::connect(cold.url.clone())
+        .await
+        .unwrap()
+        .fsck(FsckRequest {
+            repository: Some(repo(&path)),
+            repo_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        fsck.error.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&fsck.error)
+    );
+}

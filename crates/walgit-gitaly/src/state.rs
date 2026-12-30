@@ -23,7 +23,13 @@ pub struct Storage {
     pub store: DynStore,
     pub registry: Arc<Registry>,
     pub walgit: Arc<walgit_config::Config>,
+    /// Serialises creating and removing a repository on this instance (striped by id): a
+    /// removal deletes everything under the repository's prefix, so it must never overlap a
+    /// create of the same repository (a retry of a cancelled create, say).
+    lifecycle: Vec<Arc<tokio::sync::Mutex<()>>>,
 }
+
+const LIFECYCLE_STRIPES: usize = 64;
 
 impl Storage {
     pub fn new(name: impl Into<String>, store: DynStore, walgit: walgit_config::Config) -> Self {
@@ -33,7 +39,19 @@ impl Storage {
             registry: Registry::new(store.clone(), walgit.clone()),
             store,
             walgit,
+            lifecycle: (0..LIFECYCLE_STRIPES)
+                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
         }
+    }
+
+    /// Hold while creating or removing repository `id` (see `lifecycle`).
+    pub async fn lifecycle_lock(&self, id: &RepoId) -> tokio::sync::OwnedMutexGuard<()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id.to_string().hash(&mut h);
+        let stripe = usize::try_from(h.finish() % LIFECYCLE_STRIPES as u64).unwrap_or(0);
+        self.lifecycle[stripe].clone().lock_owned().await
     }
 }
 
@@ -221,12 +239,25 @@ impl RepoRef {
         })
     }
 
+    /// [`exists`](Self::exists) once no create or removal of this repository is in progress
+    /// on this instance. Use it to choose between creating and updating: a half-made
+    /// repository of a cancelled create is still there until its clean-up finishes.
+    pub async fn exists_settled(&self) -> Result<bool, Status> {
+        let _lock = self.storage.lifecycle_lock(&self.id).await;
+        self.exists().await
+    }
+
+    /// Whether the repository's manifest is in the bucket, like Gitaly checks that the
+    /// directory is there: a damaged repository still exists (and can be removed).
     pub async fn exists(&self) -> Result<bool, Status> {
-        match self.storage.registry.open(&self.id).await {
-            Ok(_) => Ok(true),
-            Err(WalError::NotFound) => Ok(false),
-            Err(e) => Err(wal_status(e)),
-        }
+        use walgit_store::ObjectStore;
+        let prefixed =
+            walgit_store::Prefixed::new(self.storage.store.clone(), self.id.store_prefix());
+        prefixed
+            .head(walgit_proto::keys::MANIFEST)
+            .await
+            .map(|m| m.is_some())
+            .map_err(|e| Status::unavailable(format!("checking repository: {e}")))
     }
 }
 
@@ -279,6 +310,28 @@ impl OpenRepo {
 pub fn wal_status(e: WalError) -> Status {
     match e {
         WalError::NotFound => Status::not_found("repository not found"),
+        // The bucket contradicts itself: an object the manifest references is missing, or the
+        // manifest does not decode. Gitaly answers NotFound for a repository it cannot read as
+        // one, and GitLab handles that (`NoRepository`: lists fall back, removal still works);
+        // anything else would fail every page that touches the project.
+        WalError::Store(walgit_store::StoreError::NotFound { key }) => {
+            tracing::error!(%key, "repository is damaged: a referenced object is missing");
+            Status::not_found(format!("repository is damaged: {key} is missing"))
+        }
+        WalError::Coord(walgit_store::coord::CoordError::Decode(e)) => {
+            tracing::error!(error = %e, "repository is damaged: an object does not decode");
+            Status::not_found(format!("repository is damaged: {e}"))
+        }
+        WalError::Coord(walgit_store::coord::CoordError::Store(
+            walgit_store::StoreError::NotFound { key },
+        )) => {
+            tracing::error!(%key, "repository is damaged: a referenced object is missing");
+            Status::not_found(format!("repository is damaged: {key} is missing"))
+        }
+        WalError::Corrupt(m) => {
+            tracing::error!(error = %m, "repository is damaged");
+            Status::not_found(format!("repository is damaged: {m}"))
+        }
         WalError::AlreadyExists => Status::already_exists("repository exists already"),
         WalError::RefConflict { name, .. } => {
             Status::failed_precondition(format!("reference update failed: {name}"))

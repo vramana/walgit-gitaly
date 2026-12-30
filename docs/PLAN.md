@@ -101,6 +101,47 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
 - **Scratch ownership**: `<scratch_dir>/<instance_name>/`, held by an `flock` on
   `<instance_name>.lock`; startup clears its own leftovers and those of dead instances.
 
+## Deletes in the write path
+
+Rule: never delete on a guess. An error, a 412, or "I could not see it" is not evidence that
+an object is unreferenced; unreferenced objects are left for a later sweep. Every delete that
+remains, and why it is safe:
+
+- **Own log segment after a lost manifest CAS** (`walgit-wal` `drop_own_slot`): only when
+  `resolve_cas` says `Lost`: the CAS failed with 412 *and* a fresh read of the manifest does not
+  reference the segment *and* no checkpoint covers its seqs. Our `If-Match` names a version that
+  is gone, so no manifest can ever reference this segment version; the delete is conditional on
+  the version we wrote. Any other outcome (a 5xx, an unreadable manifest, a checkpoint that may
+  have folded our entries in) keeps the segment and reports the error.
+- **Burned orphan segments** (`sweep_burned`): after *our* manifest CAS succeeded, the orphans
+  we skipped at claim time are deleted (conditional on their versions). Their writers' CASes were
+  conditioned on a manifest version our successful CAS replaced, so none can land; had one landed
+  first, our CAS would have failed.
+- **Repository removal** (`Registry::delete`, for `RemoveRepository`, `DeleteObjectPool`, and a
+  half-made repository whose create failed or was cancelled): the manifest goes first (the
+  repository disappears atomically for readers), then every object under the prefix. Creates and
+  removals of one repository are serialised on this instance (`Storage::lifecycle_lock`); a
+  cancelled create hands its lock to its clean-up, so a retry waits for it to finish
+  (`exists_settled`). Not serialised across instances: GitLab sends one repository's calls to the
+  one address of its storage.
+- **Custom hooks / pool link sidecars**: replaced or removed on request (`SetCustomHooks`,
+  `DisconnectGitAlternates`); not referenced by the WAL.
+- **Leases** (`walgit-store` `coord`): conditional on the holder's version; coordination only.
+- Local cache files (scratch of dead instances, superseded local packs) are never in the bucket.
+
+Not done here: no process deletes unreferenced packs or segments from the bucket yet (walgit's
+`maintain` GC is part of walgit-server, which this server does not run). Garbage only grows,
+slowly; a sweep with a grace period and a fresh manifest read is future work.
+
+## Damaged repositories
+
+A repository whose bucket contents contradict themselves (a referenced object missing, a
+manifest that does not decode) still exists (`RepositoryExists` checks only that the manifest
+is present, as Gitaly checks the directory) and can be removed. Reads that need what is missing
+answer `NotFound` "repository is damaged: ..." (logged at error level): GitLab treats that as
+`NoRepository`, so its cached repository methods fall back instead of failing every page that
+lists the project. Transient store errors are never reported as `NotFound`.
+
 ## State (all of it)
 - **Object store** (source of truth): each repository's WAL under `repos/<owner>/<name>/`
   (walgit), plus the sidecar objects in `src/sidecar.rs` (custom hooks tarball, pool link).

@@ -118,3 +118,39 @@ fn self_peeled_entries_from_old_snapshots_are_not_advertised() {
     repo.load_ref_snapshot(&snap.into()).unwrap();
     assert_eq!(peeled_lines(&repo), Vec::<String>::new());
 }
+
+/// A writer killed mid `commit-graph write` leaves `commit-graph-chain.lock`; git never removes
+/// it and every later update fails. An old one is cleared; a fresh one (a live writer) is not.
+#[tokio::test]
+async fn a_stale_commit_graph_lock_does_not_block_updates() {
+    let (_root, repo, commit) = repo_with_commit();
+    git(repo.path(), &["update-ref", "refs/heads/main", &commit]);
+    git(repo.path(), &["repack", "-adq"]);
+    repo.refresh_async().await.unwrap();
+    let packs: Vec<_> = repo
+        .packs()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.checksum)
+        .collect();
+    assert!(!packs.is_empty());
+    let dir = repo.path().join("objects/info/commit-graphs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = dir.join("commit-graph-chain.lock");
+
+    // A live writer's lock: left alone, so this update fails as git makes it fail.
+    std::fs::write(&lock, b"").unwrap();
+    assert!(repo.update_commit_graph(&packs, false).await.is_err());
+    assert!(lock.exists());
+
+    // An hour old: abandoned.
+    let out = Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&lock)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    repo.update_commit_graph(&packs, false).await.unwrap();
+    assert!(!lock.exists());
+    assert!(dir.join("commit-graph-chain").exists());
+}

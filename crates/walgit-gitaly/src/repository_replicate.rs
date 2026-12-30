@@ -53,7 +53,7 @@ pub async fn from_remote(
 ) -> Result<Vec<u8>, Status> {
     let src = read_source(md, source).await?;
     let custom_hooks = src.custom_hooks.clone();
-    if target.exists().await? {
+    if target.exists_settled().await? {
         sync(&target.open().await?, &src).await?;
     } else {
         let what = "replicating repository";

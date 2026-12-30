@@ -113,6 +113,7 @@ impl ObjectPoolService for Service {
         let format = object_format(&origin);
         // `Registry::create` hands back a cached handle for an existing repository; the CAS
         // on the manifest still catches a concurrent create on another instance.
+        let _lock = pool.storage.lifecycle_lock(&pool.id).await;
         if pool.exists().await? {
             return Err(Status::already_exists(
                 "creating object pool: repository exists already",
@@ -152,6 +153,7 @@ impl ObjectPoolService for Service {
     ) -> Result<Response<DeleteObjectPoolResponse>, Status> {
         let req = request.into_inner();
         let pool = self.pool_ref(req.object_pool.as_ref())?;
+        let _lock = pool.storage.lifecycle_lock(&pool.id).await;
         match pool.storage.registry.delete(&pool.id).await {
             Ok(()) | Err(WalError::NotFound) => Ok(Response::new(DeleteObjectPoolResponse {})),
             Err(e) => Err(Status::internal(format!("remove: {e}"))),

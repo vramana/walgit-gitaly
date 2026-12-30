@@ -165,3 +165,116 @@ async fn cancelled_replication_leaves_no_repository() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// A retry that starts the moment a replication is cancelled (GitLab retrying a move) must end
+/// up with an intact repository: the cancelled attempt's clean-up must not delete what the
+/// retry writes. Checked from a cold cache, with a full fsck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_right_after_a_cancelled_replication_is_intact() {
+    use base64::Engine;
+    use gitaly_proto::repository_service_client::RepositoryServiceClient;
+    use gitaly_proto::{CalculateChecksumRequest, FsckRequest, ReplicateRepositoryRequest};
+
+    let source = common::start().await;
+    let bucket: walgit_store::DynStore = walgit_store::memory::MemoryStore::shared();
+    let slow: walgit_store::DynStore = std::sync::Arc::new(common::SlowDeletes {
+        inner: bucket,
+        delay: Duration::from_millis(40),
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = common::walgit_config(cache.path());
+    let target = common::start_with_storage(
+        walgit_gitaly::state::Storage::new("walgit", slow, cfg),
+        cache,
+    )
+    .await;
+    let servers = format!(
+        r#"{{"default":{{"address":"{}","token":""}}}}"#,
+        source.url.replace("http://", "tcp://")
+    );
+    for round in 0..3 {
+        let path = hashed_path(&format!("cancel-then-retry-{round}"));
+        seed(
+            &source,
+            &path,
+            "head -c 60000000 /dev/urandom > big && git add big && git commit -q -m big\ngit tag -a -m t v1\n",
+        )
+        .await;
+        let mut dst = repo(&path);
+        dst.storage_name = "walgit".into();
+        let request = || {
+            let mut req = tonic::Request::new(ReplicateRepositoryRequest {
+                repository: Some(dst.clone()),
+                source: Some(repo(&path)),
+            });
+            req.metadata_mut().insert(
+                "gitaly-servers",
+                base64::engine::general_purpose::STANDARD
+                    .encode(&servers)
+                    .parse()
+                    .unwrap(),
+            );
+            req
+        };
+        let target_ref = target.state.resolve(Some(&dst)).unwrap();
+        let url = target.url.clone();
+        let first = request();
+        let call = tokio::spawn(async move {
+            let mut client = RepositoryServiceClient::connect(url).await.unwrap();
+            client.replicate_repository(first).await
+        });
+        while !target_ref.exists().await.unwrap() {
+            assert!(
+                !call.is_finished(),
+                "replication finished before it could be cancelled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        call.abort();
+
+        // The retry, at once.
+        RepositoryServiceClient::connect(target.url.clone())
+            .await
+            .unwrap()
+            .replicate_repository(request())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let cold = common::cold(&target).await;
+        let mut c = RepositoryServiceClient::connect(cold.url.clone())
+            .await
+            .unwrap();
+        let fsck = c
+            .fsck(FsckRequest {
+                repository: Some(dst.clone()),
+                repo_only: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            fsck.error.is_empty(),
+            "round {round}: {}",
+            String::from_utf8_lossy(&fsck.error)
+        );
+        let sum = |r: gitaly_proto::Repository| CalculateChecksumRequest {
+            repository: Some(r),
+        };
+        let got = c
+            .calculate_checksum(sum(dst.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .checksum;
+        let want = RepositoryServiceClient::connect(source.url.clone())
+            .await
+            .unwrap()
+            .calculate_checksum(sum(repo(&path)))
+            .await
+            .unwrap()
+            .into_inner()
+            .checksum;
+        assert_eq!(got, want, "round {round}");
+    }
+}

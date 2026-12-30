@@ -761,7 +761,7 @@ impl RepositoryService for Service {
                 format!("--branch={branch}"),
             ]);
         }
-        if target.exists().await? {
+        if target.exists_settled().await? {
             return Err(already_exists("creating fork"));
         }
         let source = source_ref.open().await?;
@@ -801,7 +801,7 @@ impl RepositoryService for Service {
         if req.url.is_empty() {
             return Err(invalid("empty Url"));
         }
-        if target.exists().await? {
+        if target.exists_settled().await? {
             return Err(already_exists("creating repository"));
         }
         let mut url = reqwest::Url::parse(&req.url).ok();
@@ -955,7 +955,7 @@ impl RepositoryService for Service {
             .map_err(|e| Status::internal(format!("first request failed: {}", e.message())))?
             .ok_or_else(|| Status::internal("first request failed: EOF"))?;
         let target = self.state.resolve(first.repository.as_ref())?;
-        if target.exists().await? {
+        if target.exists_settled().await? {
             return Err(already_exists("creating repository"));
         }
         let staged = Staged::new(&self.state.exec)?;
@@ -1032,7 +1032,7 @@ impl RepositoryService for Service {
     ) -> Result<Response<CreateRepositoryFromSnapshotResponse>, Status> {
         let req = request.into_inner();
         let target = self.state.resolve(req.repository.as_ref())?;
-        if target.exists().await? {
+        if target.exists_settled().await? {
             return Err(already_exists("creating repository"));
         }
         let staged = Staged::new(&self.state.exec)?;
@@ -1234,6 +1234,7 @@ impl RepositoryService for Service {
         request: Request<RemoveRepositoryRequest>,
     ) -> Result<Response<RemoveRepositoryResponse>, Status> {
         let r = self.state.resolve(request.get_ref().repository.as_ref())?;
+        let _lock = r.storage.lifecycle_lock(&r.id).await;
         r.storage.registry.delete(&r.id).await.map_err(wal_status)?;
         Ok(Response::new(RemoveRepositoryResponse {}))
     }
@@ -1469,7 +1470,7 @@ async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status
 /// Make `target` a mirror of `source`: created from a mirror clone when missing, otherwise
 /// every ref synchronised (stale ones deleted) and `HEAD` moved to the source's.
 async fn replicate(source: &OpenRepo, target: &RepoRef) -> Result<(), Status> {
-    if !target.exists().await? {
+    if !target.exists_settled().await? {
         let staged = Staged::new(&source.r.exec)?;
         let staged = source
             .read(|sdir| async move {

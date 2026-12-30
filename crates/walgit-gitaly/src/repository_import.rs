@@ -235,6 +235,9 @@ where
     F: FnOnce(OpenRepo) -> Fut,
     Fut: std::future::Future<Output = Result<(), Status>>,
 {
+    // Held from the existence check until the attempt is settled, including the clean-up of a
+    // cancelled attempt (the guard hands it to that task): a retry waits for it.
+    let lock = target.storage.lifecycle_lock(&target.id).await;
     if target.exists().await? {
         return Err(already_exists(what));
     }
@@ -248,9 +251,10 @@ where
             other => wal_status(other),
         })?;
     // Until `populate` succeeds the new repository is half made: remove it on failure, and
-    // also when this future is dropped (the caller went away mid-copy), from a spawned task.
+    // also when this future is dropped (the caller went away mid-copy), from a spawned task
+    // that keeps the lock until the removal is done.
     let mut guard = RemoveUnlessDone {
-        target: Some(target.clone()),
+        target: Some((target.clone(), lock)),
     };
     let open = target.open().await?;
     match populate(open).await {
@@ -259,8 +263,9 @@ where
             Ok(())
         }
         Err(e) => {
-            guard.target = None;
-            remove_half_created(target).await;
+            if let Some((target, _lock)) = guard.target.take() {
+                remove_half_created(&target).await;
+            }
             Err(e)
         }
     }
@@ -274,17 +279,19 @@ async fn remove_half_created(target: &RepoRef) {
 
 /// Removes the repository when dropped while still holding it.
 struct RemoveUnlessDone {
-    target: Option<RepoRef>,
+    target: Option<(RepoRef, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
 impl Drop for RemoveUnlessDone {
     fn drop(&mut self) {
-        if let Some(target) = self.target.take()
+        if let Some((target, lock)) = self.target.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             tracing::warn!(repo = %target.id, "request cancelled: removing half-created repository");
-
-            rt.spawn(async move { remove_half_created(&target).await });
+            rt.spawn(async move {
+                remove_half_created(&target).await;
+                drop(lock);
+            });
         }
     }
 }

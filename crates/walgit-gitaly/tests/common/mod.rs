@@ -325,3 +325,53 @@ git add . && git commit -q -m "Third commit"
 git tag v1.0.0 HEAD~1
 git tag -a v1.1.0 -m "Release 1.1.0" HEAD
 "#;
+
+/// A store whose deletes take `delay` each (S3 deletes one object per request): widens the
+/// window in which a repository removal overlaps other work.
+pub struct SlowDeletes {
+    pub inner: walgit_store::DynStore,
+    pub delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl walgit_store::ObjectStore for SlowDeletes {
+    fn backend(&self) -> &'static str {
+        "slow-deletes"
+    }
+    async fn get(
+        &self,
+        key: &str,
+        opts: walgit_store::GetOptions,
+    ) -> walgit_store::Result<walgit_store::GetResult> {
+        self.inner.get(key, opts).await
+    }
+    async fn head(&self, key: &str) -> walgit_store::Result<Option<walgit_store::ObjectMeta>> {
+        self.inner.head(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        body: walgit_store::PutBody,
+        opts: walgit_store::PutOptions,
+    ) -> walgit_store::Result<walgit_store::ObjectMeta> {
+        self.inner.put(key, body, opts).await
+    }
+    async fn delete(
+        &self,
+        key: &str,
+        if_version: Option<walgit_store::Version>,
+    ) -> walgit_store::Result<()> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.delete(key, if_version).await
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> futures::stream::BoxStream<'static, walgit_store::Result<walgit_store::ObjectMeta>> {
+        self.inner.list(prefix, start_after)
+    }
+    async fn list_prefixes(&self, prefix: &str) -> walgit_store::Result<Vec<String>> {
+        self.inner.list_prefixes(prefix).await
+    }
+}

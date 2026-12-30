@@ -1,5 +1,6 @@
 #!/bin/sh
-# Memory while publishing a big repository, against a real S3 API (throwaway rustfs container).
+# walgit's object-store contract, then memory while publishing a big repository, against a real
+# S3 API (throwaway rustfs container).
 #
 #   scripts/s3-memory.sh
 #
@@ -26,6 +27,10 @@ docker run --rm --network "$NET" -e AWS_ACCESS_KEY_ID=$KEY -e AWS_SECRET_ACCESS_
   -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:latest \
   --endpoint-url "http://$NAME:9000" s3 mb "s3://$BUCKET" >/dev/null
 
-WALGIT_TEST_S3_ENDPOINT="http://127.0.0.1:$PORT" WALGIT_TEST_S3_BUCKET=$BUCKET \
+export WALGIT_TEST_S3_ENDPOINT="http://127.0.0.1:$PORT" WALGIT_TEST_S3_BUCKET=$BUCKET \
   WALGIT_TEST_S3_ACCESS_KEY=$KEY WALGIT_TEST_S3_SECRET_KEY=$SECRET \
-  cargo test --release -p walgit-gitaly --test publish_memory -- --ignored --nocapture
+  AWS_ACCESS_KEY_ID=$KEY AWS_SECRET_ACCESS_KEY=$SECRET
+
+# walgit's object-store contract (conditional create/update races, listing, ranges) on the same S3.
+(cd vendor/walgit && cargo test -p walgit-store --test contract -- s3_contract)
+cargo test --release -p walgit-gitaly --test publish_memory -- --ignored --nocapture

@@ -60,6 +60,7 @@ flate2 = "1"
 workspace = true
 
 [dev-dependencies]
+async-trait = "0.1"
 tempfile.workspace = true
 sha2.workspace = true
 hex.workspace = true
