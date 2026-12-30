@@ -44,6 +44,7 @@ use walgit_git::RefSnapshotData;
 
 use crate::commit_parse::{self, ObjectReader};
 use crate::git;
+use crate::state::damaged_as_absent;
 use crate::state::{AppState, OpenRepo};
 use crate::write::{self, PublishError, Update};
 
@@ -74,8 +75,13 @@ impl RefService for Service {
         request: Request<FindDefaultBranchNameRequest>,
     ) -> Result<Response<FindDefaultBranchNameResponse>, Status> {
         let req = request.into_inner();
-        let open = self.state.open(req.repository.as_ref()).await?;
-        let snap = snapshot(&open).await?;
+        // GitLab's project list reads this through its repository cache: see `damaged_as_absent`.
+        let open = self
+            .state
+            .open(req.repository.as_ref())
+            .await
+            .map_err(damaged_as_absent)?;
+        let snap = snapshot(&open).await.map_err(damaged_as_absent)?;
         let name = if req.head_only {
             if snap.head_target.is_empty() {
                 return Err(Status::internal(

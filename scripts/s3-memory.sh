@@ -33,4 +33,4 @@ export WALGIT_TEST_S3_ENDPOINT="http://127.0.0.1:$PORT" WALGIT_TEST_S3_BUCKET=$B
 
 # walgit's object-store contract (conditional create/update races, listing, ranges) on the same S3.
 (cd vendor/walgit && cargo test -p walgit-store --test contract -- s3_contract)
-cargo test --release -p walgit-gitaly --test publish_memory -- --ignored --nocapture
+cargo test --release -p walgit-gitaly --test publish_memory -- --ignored --nocapture --test-threads=1

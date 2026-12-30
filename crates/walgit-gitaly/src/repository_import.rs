@@ -271,6 +271,32 @@ where
     }
 }
 
+/// Remove a repository, to the end even if the caller goes away (a spawned task, holding the
+/// lifecycle lock). The manifest is removed first: once it is gone the repository is gone, and
+/// what an interruption leaves under its prefix is unreferenced (log segments are keyed by the
+/// repository's incarnation, so a later repository at this path never collides with them).
+pub async fn remove_repository(r: &RepoRef) -> Result<(), Status> {
+    let r = r.clone();
+    let task = tokio::spawn(async move {
+        let _lock = r.storage.lifecycle_lock(&r.id).await;
+        match r.storage.registry.delete(&r.id).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Gone already (the manifest delete landed, a later object delete failed):
+                // done, leftovers are harmless.
+                if matches!(r.exists().await, Ok(false)) && !matches!(e, WalError::NotFound) {
+                    tracing::warn!(repo = %r.id, error = %e, "repository removed; some of its objects were left behind");
+                    Ok(())
+                } else {
+                    Err(wal_status(e))
+                }
+            }
+        }
+    });
+    task.await
+        .map_err(|e| Status::internal(format!("removing repository: {e}")))?
+}
+
 async fn remove_half_created(target: &RepoRef) {
     if let Err(del) = target.storage.registry.delete(&target.id).await {
         tracing::warn!(repo = %target.id, error = %del, "removing half-created repository");

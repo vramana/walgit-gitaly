@@ -116,3 +116,71 @@ async fn mirroring_a_big_repository_does_not_buffer_its_pack() {
         LIMIT / MIB
     );
 }
+
+/// A move onto walgit (`ReplicateRepository`) of a big repository, including the read-back of
+/// the whole copy from the bucket before success is reported: memory stays flat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs S3: scripts/s3-memory.sh"]
+async fn replicating_a_big_repository_does_not_buffer_it() {
+    use base64::Engine;
+    // The source is another server in this process; its (in-memory) store is loaded before
+    // the baseline is taken.
+    let source = common::start_storage("gitaly", None).await;
+    let path = common::hashed_path("big-replicate");
+    common::seed(
+        &source,
+        &path,
+        &format!("head -c {DATA} /dev/urandom > big && git add big && git commit -q -m big\n"),
+    )
+    .await;
+    let target = start_on_s3().await;
+    let mut dst = common::repo(&path);
+    dst.storage_name = "default".into();
+    let mut req = tonic::Request::new(ReplicateRepositoryRequest {
+        repository: Some(dst),
+        source: Some(common::repo(&path)),
+    });
+    // Source storage named differently from the target's, as in a storage move.
+    let mut src = common::repo(&path);
+    src.storage_name = "gitaly".into();
+    req.get_mut().source = Some(src);
+    let servers = format!(
+        r#"{{"gitaly":{{"address":"{}","token":""}}}}"#,
+        source.url.replace("http://", "tcp://")
+    );
+    req.metadata_mut().insert(
+        "gitaly-servers",
+        base64::engine::general_purpose::STANDARD
+            .encode(servers)
+            .parse()
+            .unwrap(),
+    );
+
+    let base = rss_bytes();
+    let peak = Arc::new(AtomicU64::new(base));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, done) = (peak.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(rss_bytes(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+    };
+    let result = RepositoryServiceClient::connect(target.url.clone())
+        .await
+        .unwrap()
+        .replicate_repository(req)
+        .await;
+    done.store(true, Ordering::Relaxed);
+    sampler.join().unwrap();
+    result.unwrap();
+    let grew = peak.load(Ordering::Relaxed).saturating_sub(base);
+    eprintln!(
+        "replicating a {} MiB repository (with the bucket read-back) grew resident memory by {} MiB",
+        DATA / MIB,
+        grew / MIB
+    );
+    assert!(grew < LIMIT, "grew by {} MiB", grew / MIB);
+}

@@ -23,13 +23,13 @@ pub struct Storage {
     pub store: DynStore,
     pub registry: Arc<Registry>,
     pub walgit: Arc<walgit_config::Config>,
-    /// Serialises creating and removing a repository on this instance (striped by id): a
-    /// removal deletes everything under the repository's prefix, so it must never overlap a
-    /// create of the same repository (a retry of a cancelled create, say).
-    lifecycle: Vec<Arc<tokio::sync::Mutex<()>>>,
+    /// Serialises creating and removing a repository on this instance, one lock per
+    /// repository: a removal deletes everything under the repository's prefix, so it must
+    /// never overlap a create of the same repository (a retry of a cancelled create, say), and
+    /// a slow copy must not hold up any other repository. Entries live while someone holds or
+    /// waits for the lock.
+    lifecycle: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
-
-const LIFECYCLE_STRIPES: usize = 64;
 
 impl Storage {
     pub fn new(name: impl Into<String>, store: DynStore, walgit: walgit_config::Config) -> Self {
@@ -39,19 +39,29 @@ impl Storage {
             registry: Registry::new(store.clone(), walgit.clone()),
             store,
             walgit,
-            lifecycle: (0..LIFECYCLE_STRIPES)
-                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
-                .collect(),
+            lifecycle: Mutex::new(HashMap::new()),
         }
     }
 
     /// Hold while creating or removing repository `id` (see `lifecycle`).
     pub async fn lifecycle_lock(&self, id: &RepoId) -> tokio::sync::OwnedMutexGuard<()> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        id.to_string().hash(&mut h);
-        let stripe = usize::try_from(h.finish() % LIFECYCLE_STRIPES as u64).unwrap_or(0);
-        self.lifecycle[stripe].clone().lock_owned().await
+        let lock = {
+            let mut map = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, w| w.strong_count() > 0);
+            let key = id.to_string();
+            match map.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(l) => l,
+                None => {
+                    let l = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(key, Arc::downgrade(&l));
+                    l
+                }
+            }
+        };
+        lock.lock_owned().await
     }
 }
 
@@ -277,7 +287,7 @@ impl OpenRepo {
         F: FnOnce(GitDir) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        let guard = self.handle.sync().await.map_err(wal_status)?;
+        let guard = self.handle.sync().await.map_err(|e| self.sync_error(e))?;
         let dir = GitDir {
             path: guard.local().path().to_path_buf(),
             object_dir: self.r.object_dir.clone(),
@@ -294,7 +304,11 @@ impl OpenRepo {
         F: FnOnce(GitDir) -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        let guard = self.handle.sync_refs().await.map_err(wal_status)?;
+        let guard = self
+            .handle
+            .sync_refs()
+            .await
+            .map_err(|e| self.sync_error(e))?;
         let dir = GitDir {
             path: guard.local().path().to_path_buf(),
             object_dir: self.r.object_dir.clone(),
@@ -304,6 +318,28 @@ impl OpenRepo {
         drop(guard);
         out
     }
+
+    /// A failed sync. `NotFound` means the repository was removed, or removed and created
+    /// again (a new incarnation): drop the cached handle so the next open starts from the
+    /// bucket and discards a local copy that is not this repository's.
+    pub fn sync_error(&self, e: WalError) -> Status {
+        if matches!(e, WalError::NotFound) {
+            self.r.storage.registry.forget(&self.r.id);
+        }
+        wal_status(e)
+    }
+}
+
+/// For the reads behind GitLab's cached repository methods (`HasLocalBranches`,
+/// `FindDefaultBranchName`): a damaged repository answers NotFound, which GitLab turns into its
+/// fallback (`NoRepository`) instead of failing every page that lists the project. Everything
+/// else, backups included, sees DataLoss.
+pub fn damaged_as_absent(s: Status) -> Status {
+    if s.code() == tonic::Code::DataLoss {
+        Status::not_found(s.message().to_owned())
+    } else {
+        s
+    }
 }
 
 /// Map an engine error to the gRPC status Gitaly would return.
@@ -311,26 +347,26 @@ pub fn wal_status(e: WalError) -> Status {
     match e {
         WalError::NotFound => Status::not_found("repository not found"),
         // The bucket contradicts itself: an object the manifest references is missing, or the
-        // manifest does not decode. Gitaly answers NotFound for a repository it cannot read as
-        // one, and GitLab handles that (`NoRepository`: lists fall back, removal still works);
-        // anything else would fail every page that touches the project.
+        // manifest does not decode. DataLoss, never NotFound: gitaly-backup reads NotFound as
+        // "nothing to back up" and would skip the repository silently. (The two reads GitLab's
+        // project list makes answer NotFound instead: see `damaged_as_absent`.)
         WalError::Store(walgit_store::StoreError::NotFound { key }) => {
             tracing::error!(%key, "repository is damaged: a referenced object is missing");
-            Status::not_found(format!("repository is damaged: {key} is missing"))
+            Status::data_loss(format!("repository is damaged: {key} is missing"))
         }
         WalError::Coord(walgit_store::coord::CoordError::Decode(e)) => {
             tracing::error!(error = %e, "repository is damaged: an object does not decode");
-            Status::not_found(format!("repository is damaged: {e}"))
+            Status::data_loss(format!("repository is damaged: {e}"))
         }
         WalError::Coord(walgit_store::coord::CoordError::Store(
             walgit_store::StoreError::NotFound { key },
         )) => {
             tracing::error!(%key, "repository is damaged: a referenced object is missing");
-            Status::not_found(format!("repository is damaged: {key} is missing"))
+            Status::data_loss(format!("repository is damaged: {key} is missing"))
         }
         WalError::Corrupt(m) => {
             tracing::error!(error = %m, "repository is damaged");
-            Status::not_found(format!("repository is damaged: {m}"))
+            Status::data_loss(format!("repository is damaged: {m}"))
         }
         WalError::AlreadyExists => Status::already_exists("repository exists already"),
         WalError::RefConflict { name, .. } => {

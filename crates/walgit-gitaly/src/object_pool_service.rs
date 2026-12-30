@@ -43,7 +43,7 @@ use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
 use walgit_wal::WalError;
 
 use crate::git::{self, GitDir};
-use crate::state::{AppState, OpenRepo, RepoRef, wal_status};
+use crate::state::{AppState, OpenRepo, RepoRef};
 use crate::write::{self, Scratch, Update};
 
 /// Key (under the member repository's store prefix) recording the pool it is linked to.
@@ -111,39 +111,17 @@ impl ObjectPoolService for Service {
         let pool = self.pool_ref(req.object_pool.as_ref())?;
         let origin = self.state.open(Some(origin)).await?;
         let format = object_format(&origin);
-        // `Registry::create` hands back a cached handle for an existing repository; the CAS
-        // on the manifest still catches a concurrent create on another instance.
-        let _lock = pool.storage.lifecycle_lock(&pool.id).await;
-        if pool.exists().await? {
-            return Err(Status::already_exists(
-                "creating object pool: repository exists already",
-            ));
-        }
-        let handle = pool
-            .storage
-            .registry
-            .create(&pool.id, format)
-            .await
-            .map_err(|e| match e {
-                WalError::AlreadyExists => {
-                    Status::already_exists("creating object pool: repository exists already")
-                }
-                other => wal_status(other),
-            })?;
-        let pool_open = OpenRepo {
-            r: pool.clone(),
-            handle,
-        };
-        if let Err(e) = fetch_from_origin(&origin, &pool_open).await {
-            // Gitaly creates pools atomically; don't leave a half-filled one behind.
-            if let Err(del) = pool.storage.registry.delete(&pool.id).await {
-                tracing::warn!(error = %del, pool = %pool.relative_path, "removing failed pool");
+        // Like every create: serialised with removals of the pool, and removed again if the
+        // fetch fails or the request is cancelled (Gitaly creates pools atomically).
+        crate::repository_import::create_repo(&pool, format, "creating object pool", |pool_open| {
+            let origin = origin.clone();
+            async move {
+                fetch_from_origin(&origin, &pool_open).await.map_err(|e| {
+                    Status::new(e.code(), format!("creating object pool: {}", e.message()))
+                })
             }
-            return Err(Status::new(
-                e.code(),
-                format!("creating object pool: {}", e.message()),
-            ));
-        }
+        })
+        .await?;
         Ok(Response::new(CreateObjectPoolResponse {}))
     }
 

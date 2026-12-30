@@ -133,14 +133,40 @@ Not done here: no process deletes unreferenced packs or segments from the bucket
 `maintain` GC is part of walgit-server, which this server does not run). Garbage only grows,
 slowly; a sweep with a grace period and a fresh manifest read is future work.
 
+## The cache never speaks for the bucket
+
+- **Incarnations**: every repository gets a random id when it is created (`Manifest.incarnation`,
+  recorded with the local copy in `walgit-state.json`). A local copy whose id differs from the
+  manifest's (the path was removed and created again, here or on another instance, or a removal
+  was interrupted before it reached the local copy) is discarded on open; create always starts
+  from an empty directory; a cached handle that sees a different id reports `NotFound` and is
+  evicted. Log segment keys carry the id (`log/<incarnation>/<seq>.pb`), so leftovers of an
+  interrupted removal never collide with a new repository's log. Manifests written before
+  incarnations have an empty id and keep working (and keep `log/<seq>.pb`).
+- **Replication is verified in the bucket** (`verify.rs`): before `ReplicateRepository` reports
+  success (GitLab deletes the original right after), a separate registry with a fresh temporary
+  cache downloads the copy from the object store alone, and every ref, HEAD and the
+  connectivity of every reachable object must match the source. Packs stream to disk (walgit's
+  range downloads no longer collect 16 × 32 MiB in memory), so memory stays flat.
+- **Removals run to completion** in a task of their own, even if the caller goes away; once the
+  manifest is gone the repository is gone, and what an interruption leaves is unreferenced.
+- **Per-repository create/remove lock** (`Storage::lifecycle_lock`): one lock per repository, so
+  a slow copy blocks nothing else.
+- **S3 deadlines** (as the GCS client has): connect 10 s, metadata 30 s, reads 60 s to open and
+  60 s between chunks, uploads 30 s + 1 s per MiB. A timeout is retryable; a timed-out
+  conditional PUT is settled by re-reading like any ambiguous one.
+
 ## Damaged repositories
 
 A repository whose bucket contents contradict themselves (a referenced object missing, a
 manifest that does not decode) still exists (`RepositoryExists` checks only that the manifest
-is present, as Gitaly checks the directory) and can be removed. Reads that need what is missing
-answer `NotFound` "repository is damaged: ..." (logged at error level): GitLab treats that as
-`NoRepository`, so its cached repository methods fall back instead of failing every page that
-lists the project. Transient store errors are never reported as `NotFound`.
+is present, as Gitaly checks the directory) and can be removed. Reads that need what is
+missing answer `DataLoss` "repository is damaged: ..." (logged at error level), so backups
+(`gitaly-backup` reads `NotFound` as "nothing to back up") fail loudly instead of skipping it.
+The two reads GitLab's project list makes through its repository cache (`HasLocalBranches`,
+`FindDefaultBranchName`) answer `NotFound` instead, which GitLab turns into its fallback rather
+than failing every page that lists the project. Transient store errors are never reported as
+either.
 
 ## State (all of it)
 - **Object store** (source of truth): each repository's WAL under `repos/<owner>/<name>/`

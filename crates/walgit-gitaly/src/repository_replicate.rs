@@ -53,6 +53,7 @@ pub async fn from_remote(
 ) -> Result<Vec<u8>, Status> {
     let src = read_source(md, source).await?;
     let custom_hooks = src.custom_hooks.clone();
+    let (want_refs, want_head) = (src.refs.clone(), src.head.clone());
     if target.exists_settled().await? {
         sync(&target.open().await?, &src).await?;
     } else {
@@ -65,6 +66,8 @@ pub async fn from_remote(
         )
         .await?;
     }
+    // GitLab deletes the source as soon as this returns: the bucket, not the cache, must hold it.
+    crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await?;
     Ok(custom_hooks)
 }
 

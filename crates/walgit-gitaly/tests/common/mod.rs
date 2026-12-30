@@ -2,6 +2,8 @@
 //! helpers to create and populate repositories through the real write path.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod lossy;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;

@@ -530,12 +530,19 @@ impl RepositoryService for Service {
         &self,
         request: Request<HasLocalBranchesRequest>,
     ) -> Result<Response<HasLocalBranchesResponse>, Status> {
-        let open = self.open(request.get_ref().repository.as_ref()).await?;
+        // GitLab's project list reads this through its repository cache: a damaged repository
+        // answers NotFound here (see `damaged_as_absent`), DataLoss everywhere else.
+        let absent = crate::state::damaged_as_absent;
+        let open = self
+            .open(request.get_ref().repository.as_ref())
+            .await
+            .map_err(absent)?;
         // `--format=%(refname)`: the default format reads the object, which a refs-only sync
         // may not have.
         let value = open
             .read_refs(|dir| async move { crate::operation_common::has_branches(&dir).await })
-            .await?;
+            .await
+            .map_err(absent)?;
         Ok(Response::new(HasLocalBranchesResponse { value }))
     }
 
@@ -1234,8 +1241,7 @@ impl RepositoryService for Service {
         request: Request<RemoveRepositoryRequest>,
     ) -> Result<Response<RemoveRepositoryResponse>, Status> {
         let r = self.state.resolve(request.get_ref().repository.as_ref())?;
-        let _lock = r.storage.lifecycle_lock(&r.id).await;
-        r.storage.registry.delete(&r.id).await.map_err(wal_status)?;
+        crate::repository_import::remove_repository(&r).await?;
         Ok(Response::new(RemoveRepositoryResponse {}))
     }
 
@@ -1267,6 +1273,15 @@ impl RepositoryService for Service {
         }
         let source = source_ref.open().await?;
         replicate(&source, &target).await?;
+        let (want_refs, want_head) = source
+            .read_refs(|dir| async move {
+                Ok((
+                    crate::repository_util::list_refs(&dir).await?,
+                    head_target(&dir).await?,
+                ))
+            })
+            .await?;
+        crate::verify::in_bucket(&target, &want_refs, want_head.as_deref()).await?;
         // Custom hooks follow the repository.
         let hooks = load_custom_hooks(&source).await?;
         let target_open = target.open().await?;

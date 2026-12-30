@@ -47,6 +47,7 @@ pub mod sidechannel;
 mod smarthttp_service;
 mod ssh_service;
 pub mod state;
+mod verify;
 pub mod write;
 
 use std::future::Future;

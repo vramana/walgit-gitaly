@@ -346,7 +346,11 @@ pub async fn publish(
 
 /// Current refs (name → oid) from a refs-level sync.
 pub async fn current_refs(repo: &OpenRepo) -> Result<HashMap<String, String>, Status> {
-    let guard = repo.handle.sync_refs().await.map_err(wal_status)?;
+    let guard = repo
+        .handle
+        .sync_refs()
+        .await
+        .map_err(|e| repo.sync_error(e))?;
     let refs = guard
         .local()
         .refs()

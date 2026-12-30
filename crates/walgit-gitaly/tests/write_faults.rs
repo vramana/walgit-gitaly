@@ -15,133 +15,15 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use futures::stream::BoxStream;
 use gitaly_proto::repository_service_client::RepositoryServiceClient;
 use gitaly_proto::*;
 use walgit_gitaly::state::Storage;
-use walgit_store::{
-    DynStore, GetOptions, GetResult, ObjectMeta, ObjectStore, PutBody, PutOptions, StoreError,
-    Version,
-};
+use walgit_store::DynStore;
 
+use common::lossy::{FAULTS, Fault, Lossy};
 use common::{TestServer, hashed_path, repo, seed};
-
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    LandedThen500,
-    LandedThen412,
-    NotLanded,
-}
-
-const FAULTS: [Fault; 3] = [Fault::LandedThen500, Fault::LandedThen412, Fault::NotLanded];
-
-/// An object store that numbers writes while armed and fails the chosen one.
-struct Lossy {
-    inner: DynStore,
-    armed: AtomicBool,
-    writes: AtomicUsize,
-    target: Mutex<Option<(usize, Fault)>>,
-    log: Mutex<Vec<String>>,
-}
-
-impl Lossy {
-    fn new(inner: DynStore) -> Arc<Self> {
-        Arc::new(Lossy {
-            inner,
-            armed: AtomicBool::new(false),
-            writes: AtomicUsize::new(0),
-            target: Mutex::new(None),
-            log: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn arm(&self, target: Option<(usize, Fault)>) {
-        *self.target.lock().unwrap() = target;
-        self.writes.store(0, Ordering::SeqCst);
-        self.log.lock().unwrap().clear();
-        self.armed.store(true, Ordering::SeqCst);
-    }
-
-    fn disarm(&self) -> Vec<String> {
-        self.armed.store(false, Ordering::SeqCst);
-        self.log.lock().unwrap().clone()
-    }
-
-    /// The fault for this write, if it is the chosen one.
-    fn next(&self, what: String) -> Option<Fault> {
-        if !self.armed.load(Ordering::SeqCst) {
-            return None;
-        }
-        let n = self.writes.fetch_add(1, Ordering::SeqCst);
-        self.log.lock().unwrap().push(what);
-        match *self.target.lock().unwrap() {
-            Some((t, f)) if t == n => Some(f),
-            _ => None,
-        }
-    }
-}
-
-fn lost(key: &str) -> StoreError {
-    StoreError::Retryable(anyhow::anyhow!("injected: response lost for {key}"))
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for Lossy {
-    fn backend(&self) -> &'static str {
-        "lossy"
-    }
-    async fn get(&self, key: &str, opts: GetOptions) -> walgit_store::Result<GetResult> {
-        self.inner.get(key, opts).await
-    }
-    async fn head(&self, key: &str) -> walgit_store::Result<Option<ObjectMeta>> {
-        self.inner.head(key).await
-    }
-    async fn put(
-        &self,
-        key: &str,
-        body: PutBody,
-        opts: PutOptions,
-    ) -> walgit_store::Result<ObjectMeta> {
-        match self.next(format!("put {key} {:?}", opts.mode)) {
-            None => self.inner.put(key, body, opts).await,
-            Some(Fault::NotLanded) => Err(lost(key)),
-            Some(Fault::LandedThen500) => {
-                self.inner.put(key, body, opts).await?;
-                Err(lost(key))
-            }
-            Some(Fault::LandedThen412) => {
-                self.inner.put(key, body, opts).await?;
-                Err(StoreError::PreconditionFailed {
-                    key: key.into(),
-                    current: self.inner.head(key).await?.map(|m| m.version),
-                })
-            }
-        }
-    }
-    async fn delete(&self, key: &str, if_version: Option<Version>) -> walgit_store::Result<()> {
-        match self.next(format!("delete {key}")) {
-            None => self.inner.delete(key, if_version).await,
-            Some(Fault::NotLanded) => Err(lost(key)),
-            Some(Fault::LandedThen500 | Fault::LandedThen412) => {
-                self.inner.delete(key, if_version).await?;
-                Err(lost(key))
-            }
-        }
-    }
-    fn list(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-    ) -> BoxStream<'static, walgit_store::Result<ObjectMeta>> {
-        self.inner.list(prefix, start_after)
-    }
-    async fn list_prefixes(&self, prefix: &str) -> walgit_store::Result<Vec<String>> {
-        self.inner.list_prefixes(prefix).await
-    }
-}
 
 /// A server whose storage `name` writes through `lossy`.
 async fn server_on(lossy: &Arc<Lossy>, name: &str) -> TestServer {
@@ -397,4 +279,87 @@ async fn replication_survives_every_write_fault() {
         }
     })
     .await;
+}
+
+/// The safety net: whatever the store does, `ReplicateRepository` never reports success unless
+/// the bucket holds the copy. Every write is swallowed in turn (acknowledged, not stored).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replication_is_verified_in_the_bucket() {
+    let source = common::start().await;
+    let path = hashed_path("verify-replicate");
+    seed(&source, &path, PUSHED).await;
+    let want = refs_of(&source, &repo(&path)).await.unwrap();
+    let servers = format!(
+        r#"{{"default":{{"address":"{}","token":""}}}}"#,
+        source.url.replace("http://", "tcp://")
+    );
+    let run = |target: Option<(usize, Fault)>| {
+        let (servers, path, want) = (servers.clone(), path.clone(), want.clone());
+        async move {
+            use base64::Engine;
+            let bucket: DynStore = walgit_store::memory::MemoryStore::shared();
+            let lossy = Lossy::new(bucket.clone());
+            let server = server_on(&lossy, "walgit").await;
+            let r = on("walgit", &path);
+            let mut req = tonic::Request::new(ReplicateRepositoryRequest {
+                repository: Some(r.clone()),
+                source: Some(repo(&path)),
+            });
+            req.metadata_mut().insert(
+                "gitaly-servers",
+                base64::engine::general_purpose::STANDARD
+                    .encode(servers)
+                    .parse()
+                    .unwrap(),
+            );
+            lossy.arm(target);
+            let replicated = RepositoryServiceClient::connect(server.url.clone())
+                .await
+                .unwrap()
+                .replicate_repository(req)
+                .await;
+            let writes = lossy.disarm();
+            let case = format!("swallowed {target:?}");
+            if replicated.is_ok() {
+                // Then the bucket must really hold it (a swallowed write that did not matter,
+                // like a custom-hooks delete of nothing).
+                let found = cold_check(&bucket, &r, &case).await;
+                assert_eq!(found.as_ref(), Some(&want), "{case}: reported success");
+            }
+            (writes, replicated.is_ok())
+        }
+    };
+    let (writes, ok) = run(None).await;
+    assert!(ok);
+    let mut caught = 0;
+    for n in 0..writes.len() {
+        if !run(Some((n, Fault::Swallowed))).await.1 {
+            caught += 1;
+        }
+    }
+    assert!(caught > 0, "no swallowed write was ever noticed");
+}
+
+/// A create whose manifest PUT landed and was answered 412 (a retried request finding its own
+/// object) is ours: it succeeds, instead of failing with AlreadyExists and leaving the
+/// repository behind for the retry to trip over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_answered_412_after_landing_succeeds() {
+    let bucket: DynStore = walgit_store::memory::MemoryStore::shared();
+    let lossy = Lossy::new(bucket.clone());
+    let server = server_on(&lossy, "default").await;
+    let r = on("default", &hashed_path("create-412"));
+    lossy.arm(Some((0, Fault::LandedThen412)));
+    RepositoryServiceClient::connect(server.url.clone())
+        .await
+        .unwrap()
+        .create_repository(CreateRepositoryRequest {
+            repository: Some(r.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let writes = lossy.disarm();
+    assert!(writes[0].contains("manifest.pb Create"), "{writes:?}");
+    assert!(cold_check(&bucket, &r, "create-412").await.is_some());
 }
