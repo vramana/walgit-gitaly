@@ -84,6 +84,42 @@ pub async fn start_storage_at(storage: &str, token: Option<&str>, bind: &str) ->
     }
 }
 
+/// Another server over `server`'s buckets with an empty cache: a wiped cache volume, or a
+/// fresh replica. Repositories are only in the object store until something syncs them.
+pub async fn cold(server: &TestServer) -> TestServer {
+    let cache = tempfile::tempdir().unwrap();
+    let mut storages = BTreeMap::new();
+    for (name, s) in &server.state.storages {
+        let mut cfg = walgit_config(&cache.path().join(name));
+        // Production skips the background prefetch for big repositories; never prefetch here,
+        // so refs-only syncs stay without packs.
+        cfg.wal.prefetch_packs = false;
+        storages.insert(
+            name.clone(),
+            Arc::new(Storage::new(name.clone(), s.store.clone(), cfg)),
+        );
+    }
+    let state = Arc::new(AppState::new(
+        "cold".into(),
+        storages,
+        exec(cache.path()),
+        server.state.auth_token.clone(),
+        walgit_gitaly::gitlab::Hooks::disabled(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(walgit_gitaly::serve(
+        state.clone(),
+        listener,
+        std::future::pending(),
+    ));
+    TestServer {
+        url: format!("http://{addr}"),
+        state,
+        _cache: cache,
+    }
+}
+
 /// A server whose GitLab hooks are `hooks` (e.g. `Hooks::recording`).
 pub async fn start_with_hooks(hooks: walgit_gitaly::gitlab::Hooks) -> TestServer {
     let cache = tempfile::tempdir().unwrap();

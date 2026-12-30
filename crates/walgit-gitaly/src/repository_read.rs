@@ -12,7 +12,6 @@ use gitaly_proto::{
     GetArchiveError, GetArchiveRequest, GetArchiveResponse, PathNotFoundError,
     SearchFilesByContentResponse, get_archive_error, get_archive_request,
 };
-use sha1::{Digest, Sha1};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tonic::{Code, Status};
 
@@ -779,28 +778,6 @@ pub async fn file_attributes(
         .filter(|w| w[2] != "unspecified")
         .map(|w| (w[0].clone(), w[1].clone(), w[2].clone()))
         .collect())
-}
-
-/// Gitaly's `git.Checksum`: XOR of the SHA-1 of every `show-ref --head` line naming HEAD or a
-/// GitLab-relevant ref, hex without leading zero bytes; `None` when nothing was added.
-pub async fn checksum(dir: &GitDir) -> Result<Option<String>, Status> {
-    let out = git::run_raw(dir, ["show-ref", "--head"], None).await?;
-    let allowed = regex::bytes::Regex::new(
-        r"HEAD|(refs/(heads|tags|keep-around|merge-requests|environments|notes)/)",
-    )
-    .map_err(|e| Status::internal(e.to_string()))?;
-    let mut sum = [0u8; 20];
-    for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        if !allowed.is_match(line) {
-            continue;
-        }
-        let digest = Sha1::digest(line);
-        for (s, d) in sum.iter_mut().zip(digest.iter()) {
-            *s ^= d;
-        }
-    }
-    let start = sum.iter().position(|b| *b != 0);
-    Ok(start.map(|s| hex::encode(&sum[s..])))
 }
 
 /// Bundle of the whole repository (`None` = all refs) or of `patterns` (rev-list stdin form).

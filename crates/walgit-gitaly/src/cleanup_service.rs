@@ -231,7 +231,7 @@ async fn apply_object_map(
 ) -> Result<(), Status> {
     let hex_len = write::zero_oid(&open).await?.len();
     let (table, values) = open
-        .read_refs(|dir| async move { lookup_table(&dir).await })
+        .read(|dir| async move { lookup_table(&dir).await })
         .await?;
     let mut chunker = Chunker {
         tx,

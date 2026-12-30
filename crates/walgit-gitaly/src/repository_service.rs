@@ -531,11 +531,10 @@ impl RepositoryService for Service {
         request: Request<HasLocalBranchesRequest>,
     ) -> Result<Response<HasLocalBranchesResponse>, Status> {
         let open = self.open(request.get_ref().repository.as_ref()).await?;
+        // `--format=%(refname)`: the default format reads the object, which a refs-only sync
+        // may not have.
         let value = open
-            .read_refs(|dir| async move {
-                let out = git::run(&dir, ["for-each-ref", "--count=1", "refs/heads/"]).await?;
-                Ok(!out.is_empty())
-            })
+            .read_refs(|dir| async move { crate::operation_common::has_branches(&dir).await })
             .await?;
         Ok(Response::new(HasLocalBranchesResponse { value }))
     }
@@ -1009,12 +1008,8 @@ impl RepositoryService for Service {
         request: Request<CalculateChecksumRequest>,
     ) -> Result<Response<CalculateChecksumResponse>, Status> {
         let open = self.open(request.get_ref().repository.as_ref()).await?;
-        let checksum = open
-            .read_refs(|dir| async move { read::checksum(&dir).await })
-            .await?;
-        Ok(Response::new(CalculateChecksumResponse {
-            checksum: checksum.unwrap_or_else(|| "0".repeat(40)),
-        }))
+        let checksum = crate::praefect_info_service::repo_checksum(&open).await?;
+        Ok(Response::new(CalculateChecksumResponse { checksum }))
     }
 
     async fn get_snapshot(

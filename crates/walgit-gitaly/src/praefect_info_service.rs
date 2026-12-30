@@ -13,8 +13,9 @@ use regex::Regex;
 use sha1::{Digest, Sha1};
 use tonic::{Request, Response, Status};
 
-use crate::git::{self, GitDir};
-use crate::state::AppState;
+use walgit_git::RefSnapshotData;
+
+use crate::state::{AppState, OpenRepo};
 
 /// Gitaly's `git.ZeroChecksum`.
 pub const ZERO_CHECKSUM: &str = "0000000000000000000000000000000000000000";
@@ -41,9 +42,7 @@ impl PraefectInfoService for Service {
     ) -> Result<Response<RepositoryReplicasResponse>, Status> {
         let req = request.into_inner();
         let open = self.state.open(req.repository.as_ref()).await?;
-        let checksum = open
-            .read_refs(|dir| async move { checksum(&dir).await })
-            .await?;
+        let checksum = repo_checksum(&open).await?;
         Ok(Response::new(RepositoryReplicasResponse {
             primary: Some(RepositoryDetails {
                 repository: Some(Repository {
@@ -58,12 +57,36 @@ impl PraefectInfoService for Service {
     }
 }
 
-/// Gitaly's repository checksum: XOR of the SHA-1 of every allowed `git show-ref --head` line,
-/// hex-encoded without leading zero bytes (Go's `big.Int`), or [`ZERO_CHECKSUM`].
-pub async fn checksum(dir: &GitDir) -> Result<String, Status> {
-    // `show-ref` exits 1 when there is no ref at all; that is the zero checksum.
-    let out = git::run_raw(dir, ["show-ref", "--head"], None).await?;
-    Ok(checksum_of(&out.stdout))
+/// Gitaly's repository checksum (`CalculateChecksum`, `RepositoryReplicas`): XOR of the SHA-1
+/// of every allowed `git show-ref --head` line, hex-encoded without leading zero bytes (Go's
+/// `big.Int`), or [`ZERO_CHECKSUM`] when there is no ref.
+///
+/// Computed from walgit's ref snapshot, not by running `show-ref`: a refs-only sync has the refs
+/// but maybe not the objects, and `show-ref` drops refs whose objects are missing.
+pub async fn repo_checksum(open: &OpenRepo) -> Result<String, Status> {
+    let o = open.clone();
+    open.read_refs(|_| async move {
+        let snap = o
+            .handle
+            .local()
+            .refs_arc()
+            .map_err(|e| Status::internal(format!("reading refs: {e}")))?;
+        Ok(checksum(&snap))
+    })
+    .await
+}
+
+/// [`repo_checksum`] of a snapshot: the lines `show-ref --head` prints for it.
+pub fn checksum(snap: &RefSnapshotData) -> String {
+    let mut lines = Vec::with_capacity(snap.refs.len() + 1);
+    if let Ok(i) = snap
+        .refs
+        .binary_search_by(|r| r.name.as_str().cmp(snap.head_target.as_str()))
+    {
+        lines.push(format!("{} HEAD", snap.refs[i].oid));
+    }
+    lines.extend(snap.refs.iter().map(|r| format!("{} {}", r.oid, r.name)));
+    checksum_of(lines.join("\n").as_bytes())
 }
 
 fn checksum_of(show_ref: &[u8]) -> String {
