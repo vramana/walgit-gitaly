@@ -94,7 +94,7 @@ impl InternalGitaly for Service {
                 )
                 .await;
                 let modification_time = match manifest {
-                    Ok(Some((_, m))) if !m.pending_create => m.updated_at,
+                    Ok(Some((_, m))) if !m.pending_create && !m.removed => m.updated_at,
                     // Deleted since the listing, or a create that has not finished.
                     Ok(_) => continue,
                     Err(e) => {
@@ -144,7 +144,7 @@ impl InternalGitaly for Service {
                 )
                 .await
                 {
-                    Ok(Some((_, m))) if !m.pending_create => {
+                    Ok(Some((_, m))) if !m.pending_create && !m.removed => {
                         walgit_wal::repo_store(&storage.store, &id, &m)
                     }
                     _ => continue,

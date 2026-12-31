@@ -10,7 +10,8 @@ timeout, cancellation, restart or storage error:
   not at all.
 - **C.** Success is never reported for something the bucket does not hold.
 
-"Exists" means: `manifest.pb` is present, decodes, and is not `pending_create`. A manifest that
+"Exists" means: `manifest.pb` is present, decodes, and is neither `pending_create` nor a
+tombstone (`removed`). A manifest that
 does not decode is a *damaged* repository: it exists (so it can be reported and removed), and
 reads answer `DataLoss`.
 
@@ -41,28 +42,53 @@ operation relies on which.
    through it. Before handing the transaction to walgit, every new ref target must be
    connected using only objects the manifest references: `git rev-list --objects --not --all`
    runs against an object directory holding links to exactly the manifest's packs plus the
-   pack being added, never the local cache as a whole. A pack ingested for a publish that did
-   not commit is removed from the cache again (`discard_unpublished`), so the cache holds only
-   what the manifest references.
+   pack being added, never the local cache as a whole. Scratch repositories borrow objects
+   the same way: their alternates point at a view of the manifest's packs (`Scratch::new`), so
+   a write can never build on an object the bucket lacks. A pack ingested for a publish that
+   did not commit is removed from the cache again once no request carrying the same pack still
+   holds it (`PackClaim`, counted per repository and checksum, so two identical concurrent
+   requests cannot delete each other's pack). A process killed in between leaves such packs
+   (and loose objects) behind; opening a repository drops every local pack the manifest does
+   not reference and every loose object (`Registry::open` → `drop_unreferenced`).
 4. **Creates are atomic** (`Registry::create_pending` → populate → `RepoHandle::seal_create`).
    The manifest is written `pending_create` (invisible: `RepositoryExists` false, `open`
-   NotFound, walks skip it), populated, verified where applicable, and sealed with one CAS.
-   A create that fails or is cancelled stays invisible; nothing is deleted; the next create of
-   the path takes the unfinished manifest over (CAS on its version).
+   NotFound, walks skip it, on the creating instance too: a pending handle is never put in the
+   handle cache), populated, verified where applicable, and sealed with one CAS. A create that
+   fails or is cancelled stays invisible; nothing is deleted; the next create of the path takes
+   the unfinished manifest (or a tombstone) over with a CAS on its version. Create never returns
+   a cached handle: it drops any under the per-repository gate and reads the bucket.
 5. **Incarnations and layouts.** Every repository gets a random `incarnation` at create; new
-   repositories (layout 1) keep every object but the manifest under `i/<incarnation>/`. A
-   removal deletes the manifest (conditional on the version it read) and then only its own
-   incarnation's subtree (or, for repositories created before layouts, its flat objects, never
+   repositories (layout 1) keep every object but the manifest under `i/<incarnation>/`. Log
+   segment keys are attempt-unique (`log/<inc>/<seq>-<uuid>.pb`), so no key is ever written
+   twice. A removal commits by replacing the manifest with a **tombstone** (`removed = true`)
+   through `cas_manifest`, conditional on the version it read and read back like any other
+   manifest write; an ambiguous outcome is settled by re-reading (a tombstone of the same
+   incarnation = removed; the same incarnation still live = try again; another incarnation =
+   not ours, NotFound). The manifest is never DELETEd: S3 has no conditional DELETE, and one
+   that reached the bucket late would remove whatever manifest is there then. Only after the
+   tombstone is confirmed does the removal delete its own incarnation's subtree (or, for repositories created before layouts, its flat objects, never
    an `i/` subtree): a removal can never touch another incarnation's objects, even one created
    on another instance while the removal runs. A local copy records its incarnation; one that
    does not match the manifest is discarded on open, and create starts from an empty directory.
+   Hence no DELETE is ever sent for a key that can later be referenced: a deleted object
+   belongs to an incarnation whose manifest is a tombstone, and no new manifest can name it.
 6. **Read back what is reported.** `ReplicateRepository` (after which GitLab deletes the
    original) opens the copy with a separate registry over a fresh temporary cache, downloads
    it from the bucket alone, and compares every ref, HEAD and object connectivity with the
    source before reporting success; a new replica is verified *before* it is sealed. Sidecar
-   writes (custom hooks, pool link) are read back and compared.
+   writes (custom hooks, pool link) are read back and compared. For an *existing* target the
+   read-back runs after the commit and writes nothing: the target is at the state of its last
+   successful manifest CAS (old or new), which is whole by (1) and (3). A failed read-back
+   reports an error, so GitLab keeps the source and retries; it cannot damage the target. A
+   read-back that could not *read* (a storage error) is `Unavailable`; only a mismatch or
+   missing objects are `DataLoss`.
 7. **Per-repository lifecycle lock** (`Storage::lifecycle_lock`): creates and removals of one
    repository are serialised on an instance; removals run to completion in their own task.
+8. **Cached handles are not trusted.** Every open re-validates its handle against the bucket
+   (conditional GET on the manifest version): a manifest that is absent, a tombstone, or of
+   another incarnation answers NotFound, and a removal evicts this instance's handle before and
+   after its tombstone commits. A repository removed on another instance is gone here on the
+   next request.
 
 ## Operations
 
@@ -85,7 +111,7 @@ hold. "Commit" means `write::commit` → walgit publish → `cas_manifest`.
 | `SetCustomHooks`, `RestoreCustomHooks` | none | sidecar PUT/DELETE, read back | as above |
 | `OptimizeRepository`, automatic checkpoints | the refs snapshot is taken from the synced copy at a fixed seq | refs snapshot + checkpoint (attempt-unique keys), manifest (CAS via (1)) | (1); a phantom 412 re-reads and finds its own checkpoint |
 | `PruneUnreachableObjects` | — | nothing (walgit keeps the bucket; no GC runs here) | trivially |
-| `RemoveRepository`, `DeleteObjectPool` | none | manifest delete (conditional), then its own incarnation's objects | (5); after the manifest delete the repository is gone; leftovers are unreferenced |
+| `RemoveRepository`, `DeleteObjectPool` | none | tombstone (manifest CAS, read back), then its own incarnation's objects | (5); once the tombstone is confirmed the repository is gone; leftovers are unreferenced |
 | `RenameRepository` | — | not implemented (GitLab 19.6.3 does not call it) | — |
 
 ## Deletes
@@ -100,10 +126,11 @@ it" is not evidence). The deletes that exist:
   the delete is conditional on the version we wrote.
 - **Burned orphan segments** (`sweep_burned`): after our own CAS succeeded; their writers'
   CASes were conditioned on a version ours replaced, so none can land.
-- **Repository removal**: the manifest (conditional on the version read), then the removed
-  incarnation's objects only (5). An in-flight publish of the removed incarnation fails its CAS
-  (the manifest is gone); whatever it uploads afterwards lands in that incarnation's subtree,
-  which no manifest references.
+- **Repository removal**: never the manifest (it becomes a tombstone); after the tombstone is
+  confirmed, the removed incarnation's objects only (5). An in-flight publish of the removed
+  incarnation fails its CAS (the version is gone); whatever it uploads afterwards lands in that
+  incarnation's subtree, which no manifest references. Its DELETEs may land arbitrarily late
+  and still touch nothing live.
 - **Sidecars** (custom hooks, pool link): on request; not referenced by the manifest.
 - **Leases**: conditional on the holder's version; coordination only.
 - **Local** (never the bucket): scratch of dead instances, discarded local copies
@@ -141,13 +168,33 @@ dropped.
 - `tests/write_sequences.rs`: create-remove-create and replicate-remove-replicate with an
   interruption at every write of the removal and a restart keeping the cache; remove racing
   replicate.
-- `tests/random_sequences.rs`: seeded random sequences (replicate, remove, delete branch,
-  restart) with random faults and cancellations, judged after every step from the bucket alone
-  against a model (A, B, C). Runs in CI; `WALGIT_SEEDS` / `WALGIT_STEPS` widen it.
+- `tests/random_sequences.rs`: seeded random sequences on two instances sharing one bucket
+  (create, replicate, commit, remove, delete branch, reads that cache handles, restarts that
+  keep the cache, identical retries of failed requests) with random faults, delayed writes
+  and deletes that land after their sender gave up, and cancellations; judged after every
+  step from the bucket alone against a model (A, B, C). Runs in CI; `WALGIT_SEEDS` /
+  `WALGIT_STEPS` widen it (20 seeds × 40 steps pass).
+- `tests/retry_after_kill.rs`: for `UserCommitFiles`, `UserMergeToRef`, `UserCherryPick`,
+  `UserRevert`, `UserSquash`, `FetchSourceBranch`, `FetchRemote` and `FetchBundle`, every
+  bucket write of the first attempt fails (each fault kind, swallowed, or hangs as if the
+  process were killed); the server restarts on the same cache and the identical request must
+  succeed and pass an empty-cache fsck.
+- `tests/lifecycle_regressions.rs`: a removal sends no manifest DELETE; a create after a
+  removal on another instance is fresh; a pending create is invisible on its own instance.
 - `tests/durability.rs`: refs cannot lean on objects only in the cache; discarded local copies
   are removed at startup.
 - `tests/damaged.rs`, `tests/cold_cache.rs`, `tests/remote_gitaly.rs`: damaged repositories,
   refs-only reads on a cold cache, cancellation.
+
+## Model
+
+`spec/lifecycle.spock` is a model of the protocol above (two instances, incarnations,
+attempt-unique keys, requests that land late, restarts) checked with
+[spock](https://github.com/leostera/spock) (`npx spock-cli@0.21.0 check spec/lifecycle.spock`).
+Model `fixed` holds A, B/C and "no valid request is refused"; each `without_*` model switches
+one mechanism off and finds the counterexample it prevents (tombstones, attempt-unique keys,
+fresh creates, hidden pending creates, the manifest-pack view). `fixed_large` is a bigger
+instance (about 51 million states) to run by hand.
 
 ## Known limits
 
@@ -157,3 +204,11 @@ dropped.
 - A repository whose manifest does not decode leaves its incarnation subtree behind when
   removed (the layout is unknown); the sweep's rule (a) collects it.
 - Content of HEADed objects is checked by size, not by re-reading (see Costs).
+- Not yet covered by `retry_after_kill.rs`: `UserRebaseConfirmable`, `UserMergeBranch` (two
+  phases on one stream) and `FetchIntoObjectPool`; they use the same commit path and scratch
+  view.
+- Open: GitLab answered 500 when deleting a project whose repository is damaged; the cause is
+  not found. A lead: `FindDefaultBranchName` can answer NotFound for a damaged repository
+  (GitLab's `NoRepository`), and `Repositories::DestroyService#before_delete` calls it
+  (`expire_branch_cache if exists?` → `root_ref`), so GitLab may take the repository as
+  already gone. `RemoveRepository` itself removes damaged repositories (`tests/damaged.rs`).

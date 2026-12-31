@@ -17,7 +17,16 @@ pub enum Fault {
     NotLanded,
     /// Reported as written, never stored (a store that lies; for testing safety nets).
     Swallowed,
+    /// Reported failed at once (a timeout), but the request reaches the bucket later and is
+    /// applied then, conditions evaluated at that moment.
+    Delayed,
+    /// Never answers: the request stays stuck with everything it holds (nothing it would clean
+    /// up on failure runs), as when its process is killed.
+    Hang,
 }
+
+/// How late a `Fault::Delayed` request lands.
+pub const DELAY_MS: u64 = 250;
 
 pub const FAULTS: [Fault; 3] = [Fault::LandedThen500, Fault::LandedThen412, Fault::NotLanded];
 
@@ -46,6 +55,11 @@ impl Lossy {
         self.writes.store(0, Ordering::SeqCst);
         self.log.lock().unwrap().clear();
         self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// How many writes were seen since `arm`.
+    pub fn writes_seen(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
     }
 
     pub fn disarm(&self) -> Vec<String> {
@@ -91,6 +105,15 @@ impl ObjectStore for Lossy {
         match self.next(format!("put {key} {:?}", opts.mode)) {
             None => self.inner.put(key, body, opts).await,
             Some(Fault::NotLanded) => Err(lost(key)),
+            Some(Fault::Hang) => std::future::pending().await,
+            Some(Fault::Delayed) => {
+                let (inner, key2) = (self.inner.clone(), key.to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(DELAY_MS)).await;
+                    let _ = inner.put(&key2, body, opts).await;
+                });
+                Err(lost(key))
+            }
             Some(Fault::Swallowed) => Ok(ObjectMeta {
                 key: key.into(),
                 size: 0,
@@ -113,6 +136,15 @@ impl ObjectStore for Lossy {
         match self.next(format!("delete {key}")) {
             None => self.inner.delete(key, if_version).await,
             Some(Fault::NotLanded) => Err(lost(key)),
+            Some(Fault::Hang) => std::future::pending().await,
+            Some(Fault::Delayed) => {
+                let (inner, key2) = (self.inner.clone(), key.to_owned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(DELAY_MS)).await;
+                    let _ = inner.delete(&key2, if_version).await;
+                });
+                Err(lost(key))
+            }
             Some(Fault::Swallowed) => Ok(()),
             Some(Fault::LandedThen500 | Fault::LandedThen412) => {
                 self.inner.delete(key, if_version).await?;

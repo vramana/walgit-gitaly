@@ -1,0 +1,584 @@
+// walgit's repository lifecycle on an S3-style bucket, as walgit-gitaly drives it.
+//
+// One repository path, two server instances, one GitLab client issuing one request at a
+// time. The bucket gives conditional PUTs (If-Match / If-None-Match) and unconditional
+// DELETEs; any request may land late (after its sender gave up, was killed or retried), and
+// any response may be lost. Instances keep an in-memory handle and a local object cache.
+//
+// Requests: create (pending, then seal), push (build a pack, ingest it into the local cache,
+// upload, claim a log segment, CAS the manifest), remove, and reads that cache a handle.
+// Any request may be cancelled or its instance killed at any step; restarts keep the local
+// cache and lose the handle.
+//
+// Design switches (each one a fix; `current` has none):
+//   TOMBSTONE     removal is a conditional PUT of a tombstone, never a manifest DELETE
+//   UNIQUE_KEYS   log segment keys are unique per write attempt
+//   FRESH_CREATE  create never answers from a cached handle
+//   HIDE_PENDING  a pending (unsealed) repository's handle is never cached
+//   ABSENT_EVICTS a handle that finds the manifest gone (or tombstoned) is dropped
+//   MANIFEST_VIEW a push builds its pack against the manifest's objects, not the local cache
+//
+// Invariants (docs/DURABILITY.md):
+//   A  a live repository's manifest references only objects in the bucket, and its refs
+//      only objects its manifest references;
+//   B/C what the client was last told (created / pushed) is what the bucket holds;
+//   R  a push is never refused because of what an earlier attempt left in a cache.
+
+type Inst;
+
+type Inc;
+
+const ATTEMPTS: Nat;
+const IDS: Nat;
+const VERSIONS: Nat;
+const TOMBSTONE: Bool;
+const UNIQUE_KEYS: Bool;
+const FRESH_CREATE: Bool;
+const HIDE_PENDING: Bool;
+const ABSENT_EVICTS: Bool;
+const MANIFEST_VIEW: Bool;
+
+type Attempt = 0..ATTEMPTS;
+
+type Id = 0..IDS;
+
+type Ver = 0..=VERSIONS;
+
+type Life =
+    | Pending
+    | Live
+    | Removed
+
+// Bucket keys of one incarnation: its push's pack, and log segments (by write attempt).
+type Key =
+    | Pack(Inc)
+    | Seg(Inc, Attempt)
+
+struct Man {
+    inc: Inc,
+    life: Life,
+    pushed: Bool,
+    packs: Set<Key>,
+    segs: Set<Key>,
+}
+
+// A request on its way to the bucket, possibly landing long after its sender stopped
+// waiting. `Tomb` is conditional on the manifest version its sender read.
+type Req =
+    | DelMan(Id)
+    | Tomb(Ver, Id)
+    | Del(Key, Id)
+
+type Stage =
+    | Built
+    | Ingested
+    | Uploaded
+    | Claimed
+
+type Op =
+    | Idle
+    | Creating(Inst, Inc)
+    | Pushing { at: Inst, h: Inc, ver: Ver, pack: Bool, seg: Option<Key>, stage: Stage }
+    | Removing(Inst, Inc)
+
+struct State {
+    man: Option<Man>,
+    ver: Ver,
+    store: Set<Key>,
+    flying: Set<Req>,
+    next_id: 0..=IDS,
+    next_attempt: 0..=ATTEMPTS,
+    used: Set<Inc>,
+    handle: Map<Inst, Option<Inc>>,
+    local: Map<Inst, Set<Key>>,
+    op: Op,
+    // What the client was last told and may rely on: the repository exists (`Some`), with
+    // its push done (`true`) or not.
+    told: Option<(Inc, Bool)>,
+    refused: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            man: None,
+            ver: 0,
+            store: {},
+            flying: {},
+            next_id: 0,
+            next_attempt: 0,
+            used: {},
+            handle: {i -> None for i: Inst},
+            local: {i -> {} for i: Inst},
+            op: Idle,
+            told: None,
+            refused: false,
+        }
+    }
+
+    fn bump(self) -> Ver {
+        self.ver + 1
+    }
+
+    fn live_inc(self) -> Option<Inc> {
+        match self.man {
+            Some(m) => if m.life == Live { Some(m.inc) } else { None },
+            None => None,
+        }
+    }
+
+    fn send(self, r: Req) -> State {
+        Self {
+            ..self,
+            flying: self.flying | {r},
+            next_id: self.next_id + 1,
+        }
+    }
+
+    // ---- create ---------------------------------------------------------------------------
+
+    // The current create answers from a cached handle; that handle's own view of the
+    // manifest says "not pending", so the seal is a no-op and the create reports success.
+    action create_from_cache(self, i: Inst) -> State {
+        require self.op == Idle;
+        require !FRESH_CREATE;
+        require let Some(x) = self.handle[i];
+        Self {
+            ..self,
+            told: Some((x, false)),
+        }
+    }
+
+    action create_put(self, i: Inst) -> State {
+        require self.op == Idle;
+        require FRESH_CREATE || self.handle[i] == None;
+        require self.ver < VERSIONS;
+        let x = one_of({n for n: Inc if !(n in self.used)});
+        // Create-if-absent, or take over an unfinished create (or a tombstone).
+        let free = match self.man {
+            None => true,
+            Some(m) => m.life == Pending || (TOMBSTONE && m.life == Removed),
+        };
+        require free;
+        let man = Man { inc: x, life: Pending, pushed: false, packs: {}, segs: {} };
+        Self {
+            ..self,
+            man: Some(man),
+            ver: self.bump(),
+            used: self.used | {x},
+            handle: if HIDE_PENDING { self.handle } else { self.handle.update(i, Some(x)) },
+            op: Creating(i, x),
+        }
+    }
+
+    action create_seal(self) -> State {
+        require let Creating(i, x) = self.op;
+        require let Some(m) = self.man;
+        require m.inc == x && m.life == Pending;
+        require self.ver < VERSIONS;
+        Self {
+            ..self,
+            man:
+                Some(Man {
+                    ..m,
+                    life: Live,
+                }),
+            ver: self.bump(),
+            op: Idle,
+            told: Some((x, false)),
+        }
+    }
+
+    // ---- reads (cache a handle) -------------------------------------------------------------
+
+    action read(self, i: Inst) -> State {
+        require let Some(x) = self.live_inc();
+        require self.handle[i] != Some(x);
+        Self {
+            ..self,
+            handle: self.handle.update(i, Some(x)),
+        }
+    }
+
+    // ---- push -----------------------------------------------------------------------------
+
+    // The handle a request uses: the cached one, or a fresh open of a live repository. With
+    // ABSENT_EVICTS a cached handle whose manifest is gone, tombstoned or another
+    // incarnation's is refused (and dropped); the current code keeps a handle whose manifest
+    // vanished ("not changed").
+    fn usable(self, h: Inc) -> Bool {
+        match self.man {
+            Some(m) => m.inc == h && (m.life != Removed || !ABSENT_EVICTS),
+            None => !ABSENT_EVICTS,
+        }
+    }
+
+    action push_start(self, i: Inst) -> State {
+        require self.op == Idle;
+        let candidate = match self.handle[i] {
+            Some(c) => Some(c),
+            None => self.live_inc(),
+        };
+        require let Some(h) = candidate;
+        require self.usable(h);
+        require match self.man {
+            Some(m) => !m.pushed,
+            None => true,
+        };
+        // The pack holds the new objects: those the build's object view does not have.
+        let view = if MANIFEST_VIEW {
+            match self.man {
+                Some(m) => m.packs,
+                None => ({}),
+            }
+        } else {
+            self.local[i]
+        };
+        Self {
+            ..self,
+            handle: self.handle.update(i, Some(h)),
+            op:
+                Pushing {
+                    at: i,
+                    h: h,
+                    ver: self.ver,
+                    pack: !(Pack(h) in view),
+                    seg: None,
+                    stage: Built,
+                },
+        }
+    }
+
+    // The pack is installed into the local cache before it is published.
+    action push_ingest(self) -> State {
+        require let Pushing { at, h, ver, pack, seg, stage } = self.op;
+        require stage == Built;
+        Self {
+            ..self,
+            local:
+                if pack { self.local.update(at, self.local[at] | {Pack(h)}) } else { self.local },
+            op: Pushing { at: at, h: h, ver: ver, pack: pack, seg: seg, stage: Ingested },
+        }
+    }
+
+    action push_upload(self) -> State {
+        require let Pushing { at, h, ver, pack, seg, stage } = self.op;
+        require stage == Ingested;
+        Self {
+            ..self,
+            store: if pack { self.store | {Pack(h)} } else { self.store },
+            op: Pushing { at: at, h: h, ver: ver, pack: pack, seg: seg, stage: Uploaded },
+        }
+    }
+
+    // Claim a log segment: a create-if-absent at its key. With shared keys an existing one is
+    // an orphan of an earlier attempt: burned (deleted, by a request that may land late).
+    action push_claim(self) -> State {
+        require let Pushing { at, h, ver, pack, seg, stage } = self.op;
+        require stage == Uploaded;
+        require self.next_attempt < ATTEMPTS;
+        let k = if UNIQUE_KEYS { Seg(h, self.next_attempt) } else { Seg(h, 0) };
+        let s = Self {
+            ..self,
+            next_attempt: if UNIQUE_KEYS { self.next_attempt + 1 } else { self.next_attempt },
+        };
+        if k in s.store {
+            require s.next_id < IDS;
+            Self {
+                ..s.send(Del(k, s.next_id)),
+                op: Idle,
+            }
+        } else {
+            Self {
+                ..s,
+                store: s.store | {k},
+                op: Pushing { at: at, h: h, ver: ver, pack: pack, seg: Some(k), stage: Claimed },
+            }
+        }
+    }
+
+    // The manifest CAS. Before it, walgit-gitaly's connectivity check (manifest objects plus
+    // this pack) refuses a push whose objects only an earlier attempt's leftover has.
+    action push_commit(self) -> State {
+        require let Pushing { at, h, ver, pack, seg, stage } = self.op;
+        require stage == Claimed;
+        require let Some(k) = seg;
+        require let Some(m) = self.man;
+        if !(Pack(h) in m.packs) && !pack {
+            Self {
+                ..self,
+                op: Idle,
+                refused: true,
+            }
+        } else if self.ver == ver && m.inc == h && self.ver < VERSIONS {
+            let packs = if pack { m.packs | {Pack(h)} } else { m.packs };
+            Self {
+                ..self,
+                man:
+                    Some(Man {
+                        ..m,
+                        pushed: true,
+                        packs: packs,
+                        segs: m.segs | {k},
+                    }),
+                ver: self.bump(),
+                op: Idle,
+                told: if m.life == Live || !HIDE_PENDING { Some((h, true)) } else { self.told },
+            }
+        } else {
+            // Lost: drop our own segment (a delete that may land late).
+            require self.next_id < IDS;
+            Self {
+                ..self.send(Del(k, self.next_id)),
+                op: Idle,
+            }
+        }
+    }
+
+    // ---- remove ---------------------------------------------------------------------------
+
+    action remove_start(self, i: Inst) -> State {
+        require self.op == Idle;
+        require let Some(m) = self.man;
+        require m.life != Removed;
+        require self.next_id < IDS;
+        let r = if TOMBSTONE { Tomb(self.ver, self.next_id) } else { DelMan(self.next_id) };
+        Self {
+            ..self.send(r),
+            handle: self.handle.update(i, None),
+            op: Removing(i, m.inc),
+            told: None,
+        }
+    }
+
+    // The removal is committed in the bucket: the manifest is gone (current) or this
+    // incarnation's tombstone is there.
+    fn removal_committed(self, x: Inc) -> Bool {
+        match self.man {
+            None => true,
+            Some(m) => m.inc != x || m.life == Removed,
+        }
+    }
+
+    // Delete the removed incarnation's objects (requests that may land late), only once the
+    // removal is confirmed committed: before that the manifest still references them.
+    action remove_objects(self) -> State {
+        require let Removing(i, x) = self.op;
+        require self.removal_committed(x);
+        let k = one_of(
+            {
+                k for k in self.store if match k {
+                    Pack(n) => n == x,
+                    Seg(n, a) => n == x
+                }
+            }
+        );
+        require self.next_id < IDS;
+        self.send(Del(k, self.next_id))
+    }
+
+    action remove_done(self) -> State {
+        require let Removing(i, x) = self.op;
+        require self.removal_committed(x);
+        Self {
+            ..self,
+            handle: if ABSENT_EVICTS { self.handle.update(i, None) } else { self.handle },
+            op: Idle,
+            told: None,
+        }
+    }
+
+    // ---- the environment ------------------------------------------------------------------
+
+    action land(self) -> State {
+        let r = one_of(self.flying);
+        let s = Self {
+            ..self,
+            flying: self.flying - {r},
+        };
+        match r {
+            DelMan(n) => if s.ver < VERSIONS {
+                Self {
+                    ..s,
+                    man: None,
+                    ver: s.bump(),
+                }
+            } else {
+                s
+            },
+            Tomb(v, n) => match s.man {
+                Some(m) => if s.ver == v && s.ver < VERSIONS {
+                    Self {
+                        ..s,
+                        man:
+                            Some(Man {
+                                ..m,
+                                life: Removed,
+                            }),
+                        ver: s.bump(),
+                    }
+                } else {
+                    s
+                },
+                None => s,
+            },
+            Del(k, n) => Self {
+                ..s,
+                store: s.store - {k},
+            },
+        }
+    }
+
+    // The client gives up (timeout, cancel) or the instance running the request is killed.
+    action abandon(self) -> State {
+        require self.op != Idle;
+        Self {
+            ..self,
+            op: Idle,
+        }
+    }
+
+    action restart(self, i: Inst) -> State {
+        require self.op == Idle;
+        require self.handle[i] != None;
+        Self {
+            ..self,
+            handle: self.handle.update(i, None),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.create_seal(),
+            self.push_ingest(),
+            self.push_upload(),
+            self.push_claim(),
+            self.push_commit(),
+            self.remove_objects(),
+            self.remove_done(),
+            self.land(),
+            self.abandon(),
+            any i: Inst {
+                self.create_from_cache(i),
+                self.create_put(i),
+                self.read(i),
+                self.push_start(i),
+                self.remove_start(i),
+                self.restart(i),
+            },
+        }
+    }
+
+    // A: a live repository references only what the bucket holds, and its refs only what it
+    // references.
+    fn bucket_consistent(self) -> Bool {
+        match self.man {
+            Some(m) => m.life != Live
+            || (
+                m.packs <= self.store && m.segs <= self.store
+                && (m.pushed ==> Pack(m.inc) in m.packs)
+            ),
+            None => true,
+        }
+    }
+
+    // B/C: what the client was told is what the bucket holds.
+    fn told_holds(self) -> Bool {
+        match self.told {
+            None => true,
+            Some((x, pushed)) => match self.man {
+                Some(m) => m.inc == x && m.life == Live && (pushed ==> m.pushed),
+                None => false,
+            },
+        }
+    }
+
+    // R: a retried push is never refused over a leftover in a cache.
+    fn never_refused(self) -> Bool {
+        !self.refused
+    }
+}
+
+model fixed {
+    type Inst = {a, b};
+    type Inc = {i1, i2};
+    const ATTEMPTS = 2;
+    const IDS = 3;
+    const VERSIONS = 7;
+    const TOMBSTONE = true;
+    const UNIQUE_KEYS = true;
+    const FRESH_CREATE = true;
+    const HIDE_PENDING = true;
+    const ABSENT_EVICTS = true;
+    const MANIFEST_VIEW = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::bucket_consistent,
+        State::told_holds,
+        State::never_refused,
+    ];
+    symmetry = [Inst];
+    deadlock = false;
+}
+
+// The design as of f68c280 / walgit 29607c2.
+model current {
+    ..fixed;
+    const TOMBSTONE = false;
+    const UNIQUE_KEYS = false;
+    const FRESH_CREATE = false;
+    const HIDE_PENDING = false;
+    const ABSENT_EVICTS = false;
+    const MANIFEST_VIEW = false;
+    expect = invariant(State::told_holds);
+}
+
+// Each fix taken away on its own: each must fail, so each is needed.
+model without_tombstone {
+    ..fixed;
+    const TOMBSTONE = false;
+    expect = invariant(State::told_holds);
+}
+
+model without_unique_keys {
+    ..fixed;
+    const UNIQUE_KEYS = false;
+    expect = invariant(State::bucket_consistent);
+}
+
+model without_fresh_create {
+    ..fixed;
+    const FRESH_CREATE = false;
+    expect = invariant(State::told_holds);
+}
+
+model without_hide_pending {
+    ..fixed;
+    const HIDE_PENDING = false;
+    expect = invariant(State::told_holds);
+}
+
+model without_manifest_view {
+    ..fixed;
+    const MANIFEST_VIEW = false;
+    expect = invariant(State::never_refused);
+}
+
+// `ABSENT_EVICTS` is not needed for safety once removals are tombstones and creates never
+// answer from a cache (manifests never vanish); it stays as a guard for manifests deleted by
+// older walgit. This model checks that.
+model without_absent_evicts {
+    ..fixed;
+    const ABSENT_EVICTS = false;
+}
+
+// The full-size check: three incarnations, more attempts and versions (about 50 M states,
+// 40 s alone; run it on its own: `spock check spec/lifecycle.spock --model fixed_large`).
+model fixed_large {
+    ..fixed;
+    type Inc = {i1, i2, i3};
+    const ATTEMPTS = 3;
+    const IDS = 4;
+    const VERSIONS = 9;
+}

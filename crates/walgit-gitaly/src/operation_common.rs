@@ -151,6 +151,7 @@ pub fn quarantined(dir: &GitDir, scratch: &Scratch) -> GitDir {
         path: dir.path.clone(),
         object_dir: Some(scratch.object_dir()),
         exec: dir.exec.clone(),
+        live_packs: dir.live_packs.clone(),
     }
 }
 

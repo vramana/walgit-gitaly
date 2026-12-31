@@ -39,7 +39,7 @@ struct Source {
     format: String,
     /// Every ref (`refs/*`), sorted by name.
     refs: Vec<(String, String)>,
-    /// `HEAD`'s target, when it names one of `refs`.
+    /// `HEAD`'s target (a ref name, possibly of a branch that does not exist yet).
     head: Option<String>,
     custom_hooks: Vec<u8>,
 }
@@ -142,11 +142,10 @@ async fn read_source(md: &MetadataMap, source: &Repository) -> Result<Source, St
         .map_err(|e| ctx(e, "source HEAD"))?
         .into_inner()
         .name;
+    // HEAD is copied even when it names a branch that does not exist yet (an empty
+    // repository's `refs/heads/main`): GitLab reads the default branch from it.
     let head = String::from_utf8_lossy(&head).into_owned();
-    let head = refs
-        .binary_search_by(|(name, _)| name.as_str().cmp(&head))
-        .is_ok()
-        .then_some(head);
+    let head = head.starts_with("refs/").then_some(head);
 
     let mut stream = repos
         .get_custom_hooks(remote.request(GetCustomHooksRequest {

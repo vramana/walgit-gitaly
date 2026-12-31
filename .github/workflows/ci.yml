@@ -28,3 +28,18 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The protocol model (spec/lifecycle.spock): the fixed design holds every invariant, and each
+  # mechanism switched off fails the way it is expected to. `fixed_large` is run by hand.
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-save spock-cli@0.21.0
+      - run: npx spock check spec/lifecycle.spock --model fixed
+      - run: npx spock check spec/lifecycle.spock --model current
+      - run: npx spock check spec/lifecycle.spock --filter without_

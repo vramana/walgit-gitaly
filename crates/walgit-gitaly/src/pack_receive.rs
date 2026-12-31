@@ -285,6 +285,7 @@ where
                     path: dir.path.clone(),
                     object_dir: scratch.as_ref().map(Scratch::object_dir),
                     exec: dir.exec.clone(),
+                    live_packs: dir.live_packs.clone(),
                 };
                 connectivity(&quarantined, &mut commands).await?;
             }
@@ -676,6 +677,10 @@ async fn publish(
         None => None,
     };
 
+    // A pack no ref update commits must not stay in the cache (see `write::PackClaim`).
+    let _claim = ingested
+        .as_ref()
+        .map(|p| crate::write::PackClaim::new(open, p));
     let mut meta = HashMap::new();
     meta.insert("agent".to_owned(), caps.agent.clone());
     meta.insert("principal".to_owned(), ctx.gl_id.clone());
@@ -750,10 +755,6 @@ async fn publish(
             break;
         }
         pending = retry;
-    }
-    // A pack no ref update committed must not stay in the cache (see `write::discard_unpublished`).
-    if let Some(p) = &ingested {
-        crate::write::discard_unpublished(open, p);
     }
     if caps.atomic && any_failed {
         // Nothing of an atomic push lands when one ref fails.

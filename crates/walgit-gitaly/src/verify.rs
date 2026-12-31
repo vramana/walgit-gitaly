@@ -37,14 +37,27 @@ pub async fn in_bucket(
         ))
     };
     // `open_any`: a new replica is verified before its create is sealed.
+    // Only what the bucket says (an object missing, a mismatch) is DataLoss; failing to talk
+    // to it says nothing about the copy and is Unavailable (GitLab retries the move).
+    let read_error = |what: &str, e: walgit_wal::WalError| match &e {
+        walgit_wal::WalError::Store(se)
+            if !matches!(se, walgit_store::StoreError::NotFound { .. }) =>
+        {
+            Status::unavailable(format!("verifying the replica: {what}: {e}"))
+        }
+        walgit_wal::WalError::Io(_) => {
+            Status::unavailable(format!("verifying the replica: {what}: {e}"))
+        }
+        _ => failed(what, e.to_string()),
+    };
     let handle = registry
         .open_any(&target.id)
         .await
-        .map_err(|e| failed("open", e.to_string()))?;
+        .map_err(|e| read_error("open", e))?;
     let guard = handle
         .sync_full()
         .await
-        .map_err(|e| failed("download", e.to_string()))?;
+        .map_err(|e| read_error("download", e))?;
     let path = guard.local().path().to_path_buf();
 
     let out = git::command_in(

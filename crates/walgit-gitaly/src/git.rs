@@ -25,6 +25,10 @@ pub struct GitDir {
     pub object_dir: Option<PathBuf>,
     /// The process environment every command here runs with.
     pub exec: Arc<Exec>,
+    /// The packs the manifest referenced when this view of the cache was synced. A scratch
+    /// repository built on it borrows exactly these (not whatever else lies in the cache), so
+    /// the objects it packs are complete with respect to the bucket.
+    pub live_packs: Option<Arc<Vec<String>>>,
 }
 
 impl GitDir {
@@ -33,6 +37,7 @@ impl GitDir {
             path: path.into(),
             object_dir: None,
             exec: exec.clone(),
+            live_packs: None,
         }
     }
 

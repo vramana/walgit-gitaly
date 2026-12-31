@@ -58,13 +58,37 @@ impl Scratch {
                 init.stderr_str()
             )));
         }
+        // Borrow exactly the objects the manifest referenced at the sync this scratch is built
+        // on (links to those packs), never the whole cache: objects that only lie in the cache
+        // (a pack whose publish never committed, left by a kill) would otherwise be left out of
+        // this scratch's pack while the bucket lacks them.
+        let borrowed = match &cache.live_packs {
+            Some(packs) => {
+                let view = dir.path().join("view");
+                let pack_dir = view.join("pack");
+                tokio::fs::create_dir_all(&pack_dir)
+                    .await
+                    .map_err(|e| Status::internal(format!("scratch view: {e}")))?;
+                for checksum in packs.iter() {
+                    for ext in ["pack", "idx", "rev"] {
+                        let name = format!("pack-{checksum}.{ext}");
+                        let src = local.join("objects/pack").join(&name);
+                        if ext == "rev" && !src.exists() {
+                            continue;
+                        }
+                        std::os::unix::fs::symlink(&src, pack_dir.join(&name)).map_err(|e| {
+                            Status::internal(format!("scratch view: {}: {e}", src.display()))
+                        })?;
+                    }
+                }
+                view
+            }
+            None => local.join("objects"),
+        };
         let alternates = repo.join("objects/info/alternates");
-        tokio::fs::write(
-            &alternates,
-            format!("{}\n", local.join("objects").display()),
-        )
-        .await
-        .map_err(|e| Status::internal(format!("scratch alternates: {e}")))?;
+        tokio::fs::write(&alternates, format!("{}\n", borrowed.display()))
+            .await
+            .map_err(|e| Status::internal(format!("scratch alternates: {e}")))?;
         Ok(Self {
             _dir: dir,
             git: cache.at(&repo),
@@ -321,18 +345,14 @@ pub async fn publish(
             .map_err(PublishError::Other)?,
         None => None,
     };
+    let _claim = ingested.as_ref().map(|p| PackClaim::new(repo, p));
     repo.handle.local().fill_peeled(&mut txn);
     if txn.updates.is_empty() {
-        if let Some(p) = &ingested {
-            discard_unpublished(repo, p);
-        }
         return Ok(0);
     }
-    let committed = commit(repo, ingested.as_ref(), txn, HashMap::new()).await;
-    if let Some(p) = &ingested {
-        discard_unpublished(repo, p);
-    }
-    let result: PublishResult = committed.map_err(PublishError::Other)?;
+    let result: PublishResult = commit(repo, ingested.as_ref(), txn, HashMap::new())
+        .await
+        .map_err(PublishError::Other)?;
     for (name, r) in result.per_ref {
         if let Err(e) = r {
             let message = match e {
@@ -376,23 +396,64 @@ pub async fn commit(
         .map_err(wal_status)
 }
 
-/// A pack ingested into the cache for a publish that did not commit: remove it again, unless
-/// the manifest references it (published, now or by someone else). The local cache then holds
-/// only what the manifest references, so nothing later can lean on objects the bucket lacks.
-pub fn discard_unpublished(repo: &OpenRepo, pack: &IngestedPack) {
-    let hex = pack.checksum.to_hex().to_string();
-    if repo
-        .handle
-        .manifest()
-        .packs
-        .iter()
-        .any(|p| p.checksum == hex)
-    {
-        return;
+/// A publish's hold on a pack it ingested into the local cache. Dropped (success, failure,
+/// or the request's future dropped), the last holder removes the pack from the cache unless
+/// the manifest references it: the cache then holds only what the manifest references, so
+/// nothing later can lean on objects the bucket lacks. Counted per process, so a failing
+/// request never removes a pack an identical concurrent request is still publishing.
+pub struct PackClaim {
+    repo: OpenRepo,
+    checksum: walgit_git::ObjectId,
+    key: String,
+}
+
+impl PackClaim {
+    pub fn new(repo: &OpenRepo, pack: &IngestedPack) -> Self {
+        let key = format!("{}/{}", repo.r.id, pack.checksum.to_hex());
+        if let Ok(mut m) = repo.r.storage.inflight_packs.lock() {
+            *m.entry(key.clone()).or_insert(0) += 1;
+        }
+        Self {
+            repo: repo.clone(),
+            checksum: pack.checksum,
+            key,
+        }
     }
-    tracing::info!(repo = %repo.r.id, pack = %hex, "removing a pack whose publish did not commit");
-    if let Err(e) = repo.handle.local().remove_pack(&pack.checksum) {
-        tracing::warn!(repo = %repo.r.id, pack = %hex, error = %e, "removing an unpublished pack");
+}
+
+impl Drop for PackClaim {
+    fn drop(&mut self) {
+        let last = match self.repo.r.storage.inflight_packs.lock() {
+            Ok(mut m) => match m.get_mut(&self.key) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                _ => {
+                    m.remove(&self.key);
+                    true
+                }
+            },
+            Err(_) => false,
+        };
+        if !last {
+            return;
+        }
+        let hex = self.checksum.to_hex().to_string();
+        if self
+            .repo
+            .handle
+            .manifest()
+            .packs
+            .iter()
+            .any(|p| p.checksum == hex)
+        {
+            return;
+        }
+        tracing::info!(repo = %self.repo.r.id, pack = %hex, "removing a pack whose publish did not commit");
+        if let Err(e) = self.repo.handle.local().remove_pack(&self.checksum) {
+            tracing::warn!(repo = %self.repo.r.id, pack = %hex, error = %e, "removing an unpublished pack");
+        }
     }
 }
 
