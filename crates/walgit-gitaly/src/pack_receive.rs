@@ -285,7 +285,6 @@ where
                     path: dir.path.clone(),
                     object_dir: scratch.as_ref().map(Scratch::object_dir),
                     exec: dir.exec.clone(),
-                    live_packs: dir.live_packs.clone(),
                 };
                 connectivity(&quarantined, &mut commands).await?;
             }
@@ -626,8 +625,7 @@ async fn rev_list_connected(dir: &GitDir, tips: &[String]) -> Result<bool, Statu
     Ok(out.success())
 }
 
-/// Install the quarantined pack in the cache and publish every surviving command in one WAL
-/// entry. Per-ref outcomes are written back into `commands`.
+/// Publish the quarantined pack and every surviving command in one WAL entry. Per-ref outcomes are written back into `commands`.
 async fn publish(
     open: &OpenRepo,
     ctx: &HookContext,
@@ -642,45 +640,26 @@ async fn publish(
             cmd.error.get_or_insert_with(|| reason.to_owned());
         }
     };
-    let ingested = match pack {
-        Some(path) => {
-            let file = match tokio::fs::File::open(&path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    remote_message(sink, caps, &format!("error: {e}\n")).await;
-                    fail_all(commands, "unable to migrate objects to permanent storage");
-                    return;
-                }
-            };
-            match open
-                .handle
-                .local()
-                .ingest_pack(
-                    file,
-                    walgit_git::IngestOptions {
-                        fsck: false,
-                        max_bytes: None,
-                        thin: false,
-                    },
-                )
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::error!(error = %e, "receive-pack: installing the pack failed");
-                    remote_message(sink, caps, &format!("error: {e}\n")).await;
-                    fail_all(commands, "unable to migrate objects to permanent storage");
-                    return;
-                }
-            }
+    // Tags are peeled where the new objects are: the quarantine repository holding the pack
+    // (`<repo>/objects/pack/pack-*.pack`), which also sees the cache.
+    let peel_dir = pack
+        .as_deref()
+        .and_then(|p| p.parent()?.parent()?.parent())
+        .map_or_else(
+            || crate::git::GitDir::new(&open.r.exec, open.handle.local().path()),
+            |repo| crate::git::GitDir::new(&open.r.exec, repo),
+        );
+    // The pack stays in the quarantine until its publish commits; walgit then moves it into
+    // the cache, so a push that does not commit leaves nothing there.
+    let ingested = match pack.as_deref().map(crate::write::ingested).transpose() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e.message(), "receive-pack: reading the pack failed");
+            remote_message(sink, caps, &format!("error: {}\n", e.message())).await;
+            fail_all(commands, "unable to migrate objects to permanent storage");
+            return;
         }
-        None => None,
     };
-
-    // A pack no ref update commits must not stay in the cache (see `write::PackClaim`).
-    let _claim = ingested
-        .as_ref()
-        .map(|p| crate::write::PackClaim::new(open, p));
     let mut meta = HashMap::new();
     meta.insert("agent".to_owned(), caps.agent.clone());
     meta.insert("principal".to_owned(), ctx.gl_id.clone());
@@ -709,7 +688,13 @@ async fn publish(
             push_options: push_options.to_vec(),
             atomic: caps.atomic,
         };
-        open.handle.local().fill_peeled(&mut txn);
+        if let Err(e) = crate::write::fill_peeled(&peel_dir, &mut txn).await {
+            remote_message(sink, caps, &format!("error: {}\n", e.message())).await;
+            for &i in &pending {
+                commands[i].error = Some("failed to update ref".into());
+            }
+            return;
+        }
         let result = match crate::write::commit(open, ingested.as_ref(), txn, meta.clone()).await {
             Ok(r) => r,
             Err(e) => {

@@ -94,8 +94,8 @@ impl InternalGitaly for Service {
                 )
                 .await;
                 let modification_time = match manifest {
-                    Ok(Some((_, m))) if !m.pending_create && !m.removed => m.updated_at,
-                    // Deleted since the listing, or a create that has not finished.
+                    Ok(Some((_, m))) if !m.removed => m.updated_at,
+                    // Removed since the listing.
                     Ok(_) => continue,
                     Err(e) => {
                         let _ = tx
@@ -136,26 +136,25 @@ impl InternalGitaly for Service {
                 }
             };
             for (id, relative_path) in repos {
-                // The repository's own objects (its incarnation's subtree, for newer ones).
-                let root = Prefixed::new(storage.store.clone(), id.store_prefix());
-                let prefixed = match walgit_store::coord::get_message::<walgit_proto::v1::Manifest>(
-                    &root,
-                    walgit_proto::keys::MANIFEST,
-                )
-                .await
-                {
-                    Ok(Some((_, m))) if !m.pending_create && !m.removed => {
-                        walgit_wal::repo_store(&storage.store, &id, &m)
-                    }
-                    _ => continue,
-                };
-                let link = walgit_store::ObjectStoreExt::get_bytes(
+                let prefixed = Prefixed::new(storage.store.clone(), id.store_prefix());
+                let incarnation =
+                    match walgit_store::coord::get_message::<walgit_proto::v1::Manifest>(
+                        &prefixed,
+                        walgit_proto::keys::MANIFEST,
+                    )
+                    .await
+                    {
+                        Ok(Some((_, m))) if !m.removed => m.incarnation,
+                        _ => continue,
+                    };
+                let link = crate::sidecar::read(
                     &prefixed,
+                    &incarnation,
                     crate::object_pool_service::POOL_LINK_KEY,
                 )
                 .await;
                 let pool_disk_path = match link {
-                    Ok(Some((_, body))) => String::from_utf8_lossy(&body).trim().to_owned(),
+                    Ok(Some(body)) => String::from_utf8_lossy(&body).trim().to_owned(),
                     Ok(None) => continue,
                     Err(e) => {
                         let _ = tx

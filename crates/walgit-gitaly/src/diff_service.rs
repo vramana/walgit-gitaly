@@ -1107,7 +1107,6 @@ impl EmptyBlobObjects {
                 path: dir.path.clone(),
                 object_dir: Some(self.objects.clone()),
                 exec: dir.exec.clone(),
-                live_packs: dir.live_packs.clone(),
             },
             args,
         );

@@ -99,10 +99,10 @@ async fn abandoned_fetch_releases_the_source() {
     }
 }
 
-/// A move that is cancelled while it copies (GitLab gave up, the connection dropped) must not
-/// leave an empty repository behind on the target.
+/// A move that is cancelled while it copies (GitLab gave up, the connection dropped) leaves
+/// either no repository or a whole one: the create is one manifest write after the copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelled_replication_leaves_no_repository() {
+async fn cancelled_replication_leaves_nothing_or_a_whole_repository() {
     use base64::Engine;
     use gitaly_proto::ReplicateRepositoryRequest;
     use gitaly_proto::repository_service_client::RepositoryServiceClient;
@@ -141,29 +141,20 @@ async fn cancelled_replication_leaves_no_repository() {
         let mut client = RepositoryServiceClient::connect(url).await.unwrap();
         client.replicate_repository(req).await
     });
-    // Cancel as soon as the target repository exists (the copy is under way).
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !manifest_written(&target_ref).await {
-        assert!(
-            !call.is_finished(),
-            "replication finished before it could be cancelled"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "target repository never appeared"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Cancel while the copy is under way (the 120 MB fetch takes a while).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !call.is_finished(),
+        "replication finished before it could be cancelled"
+    );
     call.abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while target_ref.exists().await.unwrap() {
-        assert!(
-            Instant::now() < deadline,
-            "cancelled replication left the target repository behind"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(
+        !manifest_written(&target_ref).await,
+        "a cancelled replication left a repository behind"
+    );
+    assert!(!target_ref.exists().await.unwrap());
 }
 
 /// A retry that starts the moment a replication is cancelled (GitLab retrying a move) must end

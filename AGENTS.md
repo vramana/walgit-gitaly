@@ -7,10 +7,10 @@ Read `docs/PLAN.md` and `docs/DURABILITY.md` first, then `vendor/walgit/GOAL.md`
   shapes) must match upstream Gitaly for the version in `proto/gitaly/VERSION`. When unsure, read
   the Go implementation at that tag (`internal/gitaly/service/<service>/`) and its tests.
 - The object store is the only source of truth. Never acknowledge a write before walgit's
-  manifest CAS succeeds. Local disk is a cache. `docs/DURABILITY.md` is the contract: every
-  ref change goes through `write::commit`, every manifest write through walgit's
-  `cas_manifest`, every create through `create_repo` (pending, then sealed); a new operation
-  gets a row in its table.
+  manifest CAS succeeds. Local disk is a cache. `docs/DURABILITY.md` is the contract (five
+  rules): every ref change goes through `write::commit`, every create through `create_repo`
+  (one manifest write), new objects stay in a scratch until their commit, and nothing in the
+  bucket is deleted while serving a request; a new operation gets a row in its table.
 - Don't edit `proto/gitaly/*.proto` by hand; use `scripts/update-gitaly-proto.sh`.
 - Prefer changes in this repo over patches to `vendor/walgit`. When the engine needs a change,
   keep it small and upstreamable, and note it in the commit.
@@ -33,8 +33,9 @@ One module per service in `crates/walgit-gitaly/src/` (`ref_service.rs`, ...), r
   Never write into that directory.
 - **Write**: create objects in a `write::Scratch` (a temp bare repo borrowing the cache's objects
   through alternates; run plumbing in `scratch.git()`), then
-  `write::publish(&open, Some(&scratch), updates, extra)` packs the new objects and commits them
-  with the ref updates in one manifest CAS. `Update { old: None, .. }` checks against the ref's
+  `write::publish(&open, Some(&scratch), updates, extra)` packs the new objects (in the scratch)
+  and commits them with the ref updates in one manifest CAS; walgit moves the pack into the
+  cache after the commit. Never write objects into the cache directly. `Update { old: None, .. }` checks against the ref's
   current value; `Some(zero)` means "must not exist"; `new` = zero deletes.
 - **GitLab hooks** around every user-visible ref change (pushes and `OperationService`):
   `state.hooks.pre_receive(&ctx, &changes, Some(&quarantine.token))` before publishing, with

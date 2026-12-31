@@ -8,15 +8,18 @@
 //! ```
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tonic::Status;
-use walgit_git::{IngestOptions, IngestedPack, LocalRepo};
+use walgit_git::IngestedPack;
 use walgit_proto::v1::{RefTransaction, RefUpdate};
 use walgit_wal::{PublishResult, RefError};
 
+use crate::exec::Exec;
 use crate::git::{self, GitDir};
 use crate::state::{OpenRepo, wal_status};
 
@@ -58,33 +61,10 @@ impl Scratch {
                 init.stderr_str()
             )));
         }
-        // Borrow exactly the objects the manifest referenced at the sync this scratch is built
-        // on (links to those packs), never the whole cache: objects that only lie in the cache
-        // (a pack whose publish never committed, left by a kill) would otherwise be left out of
-        // this scratch's pack while the bucket lacks them.
-        let borrowed = match &cache.live_packs {
-            Some(packs) => {
-                let view = dir.path().join("view");
-                let pack_dir = view.join("pack");
-                tokio::fs::create_dir_all(&pack_dir)
-                    .await
-                    .map_err(|e| Status::internal(format!("scratch view: {e}")))?;
-                for checksum in packs.iter() {
-                    for ext in ["pack", "idx", "rev"] {
-                        let name = format!("pack-{checksum}.{ext}");
-                        let src = local.join("objects/pack").join(&name);
-                        if ext == "rev" && !src.exists() {
-                            continue;
-                        }
-                        std::os::unix::fs::symlink(&src, pack_dir.join(&name)).map_err(|e| {
-                            Status::internal(format!("scratch view: {}: {e}", src.display()))
-                        })?;
-                    }
-                }
-                view
-            }
-            None => local.join("objects"),
-        };
+        // Borrow the cached repository's objects. The cache only ever holds what a committed
+        // manifest references (new packs enter it after their commit), so nothing built here
+        // can lean on an object the bucket lacks.
+        let borrowed = local.join("objects");
         let alternates = repo.join("objects/info/alternates");
         tokio::fs::write(&alternates, format!("{}\n", borrowed.display()))
             .await
@@ -92,6 +72,39 @@ impl Scratch {
         Ok(Self {
             _dir: dir,
             git: cache.at(&repo),
+            repo,
+        })
+    }
+
+    /// An empty scratch repository borrowing nothing: the content of a repository being
+    /// created (`repository_import::create_repo`).
+    pub async fn empty(exec: &Arc<Exec>, format: &str) -> Result<Self, Status> {
+        let dir = exec
+            .tempdir("scratch-")
+            .map_err(|e| Status::internal(format!("scratch dir: {e}")))?;
+        let repo = dir.path().join("repo.git");
+        let git = GitDir::new(exec, dir.path());
+        let init = git::run_raw(
+            &git,
+            [
+                "init".as_ref(),
+                "--bare".as_ref(),
+                "--quiet".as_ref(),
+                format!("--object-format={format}").as_ref(),
+                repo.as_os_str(),
+            ],
+            None,
+        )
+        .await?;
+        if !init.success() {
+            return Err(Status::internal(format!(
+                "scratch init: {}",
+                init.stderr_str()
+            )));
+        }
+        Ok(Self {
+            _dir: dir,
+            git: git.at(&repo),
             repo,
         })
     }
@@ -115,12 +128,16 @@ impl Scratch {
     /// borrowed through alternates, which are hidden while listing).
     async fn new_objects(&self) -> Result<Vec<String>, Status> {
         let alternates = self.repo.join("objects/info/alternates");
-        let saved = tokio::fs::read(&alternates)
-            .await
-            .map_err(|e| Status::internal(format!("reading alternates: {e}")))?;
-        tokio::fs::remove_file(&alternates)
-            .await
-            .map_err(|e| Status::internal(format!("hiding alternates: {e}")))?;
+        let saved = match tokio::fs::read(&alternates).await {
+            Ok(saved) => Some(saved),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Status::internal(format!("reading alternates: {e}"))),
+        };
+        if saved.is_some() {
+            tokio::fs::remove_file(&alternates)
+                .await
+                .map_err(|e| Status::internal(format!("hiding alternates: {e}")))?;
+        }
         let listed = git::run(
             &self.git,
             [
@@ -131,41 +148,30 @@ impl Scratch {
             ],
         )
         .await;
-        tokio::fs::write(&alternates, saved)
-            .await
-            .map_err(|e| Status::internal(format!("restoring alternates: {e}")))?;
+        if let Some(saved) = saved {
+            tokio::fs::write(&alternates, saved)
+                .await
+                .map_err(|e| Status::internal(format!("restoring alternates: {e}")))?;
+        }
         Ok(String::from_utf8_lossy(&listed?)
             .lines()
             .map(str::to_owned)
             .collect())
     }
 
-    /// Hand the scratch repository's own objects to `local` as one ingested pack (`None` when
-    /// there are none), without ever holding pack data in memory.
+    /// The scratch repository's own objects as one pack inside the scratch directory (`None`
+    /// when there are none). It enters the cached repository only after its publish commits
+    /// (walgit moves it in), so a failed or killed request leaves nothing in the cache.
     ///
     /// When everything new is already one pack on disk (what `git fetch`, `index-pack` and
-    /// `clone` leave), that file is streamed in as it is. Otherwise (loose objects, several
-    /// packs) `pack-objects` is piped straight into the ingest.
-    async fn ingest(&self, local: &LocalRepo) -> Result<Option<IngestedPack>, Status> {
-        let opts = IngestOptions {
-            fsck: false,
-            max_bytes: None,
-            thin: false,
-        };
+    /// `clone` leave), that pack is used as it is; otherwise `pack-objects` writes one.
+    pub async fn pack(&self) -> Result<Option<IngestedPack>, Status> {
         let objects = self.repo.join("objects");
         let packs = own_packs(&objects.join("pack"))?;
         if !has_loose_objects(&objects)? {
             match packs.as_slice() {
                 [] => return Ok(None),
-                [pack] => {
-                    let file = tokio::fs::File::open(pack).await.map_err(|e| {
-                        Status::internal(format!("opening {}: {e}", pack.display()))
-                    })?;
-                    return local
-                        .ingest_pack(file, opts)
-                        .await
-                        .map_err(|e| Status::internal(format!("ingest: {e}")));
-                }
+                [pack] => return ingested(pack).map(Some),
                 _ => {}
             }
         }
@@ -173,14 +179,21 @@ impl Scratch {
         if ids.is_empty() {
             return Ok(None);
         }
+        let out = self.repo.join("new-pack");
+        tokio::fs::create_dir_all(&out)
+            .await
+            .map_err(|e| Status::internal(format!("new pack dir: {e}")))?;
+        let mut input = ids.join("\n");
+        input.push('\n');
+        let base = out.join("pack");
         let mut cmd = git::command(
             &self.git,
             [
-                "-c",
-                "pack.windowMemory=100m",
-                "pack-objects",
-                "--stdout",
-                "--quiet",
+                OsStr::new("-c"),
+                OsStr::new("pack.windowMemory=100m"),
+                OsStr::new("pack-objects"),
+                OsStr::new("--quiet"),
+                base.as_os_str(),
             ],
         );
         let mut child = cmd
@@ -189,41 +202,57 @@ impl Scratch {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Status::internal(format!("spawning pack-objects: {e}")))?;
-        let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err(Status::internal("pack-objects: missing pipes"));
-        };
-        let feed = tokio::spawn(async move {
-            for id in ids {
-                if stdin.write_all(id.as_bytes()).await.is_err()
-                    || stdin.write_all(b"\n").await.is_err()
-                {
-                    break;
-                }
-            }
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes()).await;
             let _ = stdin.shutdown().await;
-        });
-        let errors = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf).await;
-            buf
-        });
-        let ingested = local.ingest_pack(stdout, opts).await;
-        let status = child
-            .wait()
+        }
+        let done = child
+            .wait_with_output()
             .await
-            .map_err(|e| Status::internal(format!("waiting for pack-objects: {e}")))?;
-        let _ = feed.await;
-        let stderr = errors.await.unwrap_or_default();
-        if !status.success() {
+            .map_err(|e| Status::internal(format!("pack-objects: {e}")))?;
+        if !done.status.success() {
             return Err(Status::internal(format!(
                 "pack-objects: {}",
-                String::from_utf8_lossy(&stderr).trim()
+                String::from_utf8_lossy(&done.stderr).trim()
             )));
         }
-        ingested.map_err(|e| Status::internal(format!("ingest: {e}")))
+        let hash = String::from_utf8_lossy(&done.stdout).trim().to_owned();
+        ingested(&out.join(format!("pack-{hash}.pack"))).map(Some)
     }
+}
+
+/// An existing `pack-<hex>.pack` with its `.idx`, described for walgit.
+pub(crate) fn ingested(pack: &Path) -> Result<IngestedPack, Status> {
+    let bad = |what: &str| Status::internal(format!("{what}: {}", pack.display()));
+    let hex = pack
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("pack-"))
+        .ok_or_else(|| bad("not a pack file name"))?;
+    let checksum =
+        walgit_git::ObjectId::from_hex(hex.as_bytes()).map_err(|_| bad("not a pack checksum"))?;
+    let idx = pack.with_extension("idx");
+    let size = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.len())
+            .map_err(|e| Status::internal(format!("{}: {e}", p.display())))
+    };
+    // Object count: the last fanout entry of the index (after the 8-byte version-2 header).
+    let bytes =
+        std::fs::read(&idx).map_err(|e| Status::internal(format!("{}: {e}", idx.display())))?;
+    let fanout = if bytes.starts_with(b"\xfftOc") { 8 } else { 0 };
+    let last = bytes
+        .get(fanout + 255 * 4..fanout + 256 * 4)
+        .ok_or_else(|| bad("truncated index"))?;
+    let object_count = u64::from(u32::from_be_bytes([last[0], last[1], last[2], last[3]]));
+    Ok(IngestedPack {
+        checksum,
+        pack_size: size(pack)?,
+        idx_size: size(&idx)?,
+        pack_path: pack.to_path_buf(),
+        idx_path: idx,
+        object_count,
+    })
 }
 
 /// `*.pack` files directly in `dir` (none if it does not exist).
@@ -275,6 +304,41 @@ pub fn head_update(target: &str) -> RefUpdate {
         new_symbolic_target: target.into(),
         ..RefUpdate::default()
     }
+}
+
+/// Fill `new_peeled` of tag updates (what an annotated tag finally points at), reading objects
+/// in `dir`: a scratch repository sees the cache and its own new objects, which enter the
+/// cache only after the commit.
+pub async fn fill_peeled(dir: &GitDir, txn: &mut RefTransaction) -> Result<(), Status> {
+    let tags: Vec<usize> = txn
+        .updates
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| {
+            u.name.starts_with("refs/tags/")
+                && u.new_symbolic_target.is_empty()
+                && u.new_peeled.is_empty()
+                && !u.new_oid.is_empty()
+                && !crate::repository_util::is_zero_oid(&u.new_oid)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["rev-parse".to_owned()];
+    args.extend(
+        tags.iter()
+            .map(|&i| format!("{}^{{}}", txn.updates[i].new_oid)),
+    );
+    let out = git::run(dir, &args).await?;
+    for (&i, peeled) in tags.iter().zip(String::from_utf8_lossy(&out).lines()) {
+        let u = &mut txn.updates[i];
+        if peeled != u.new_oid {
+            u.new_peeled = peeled.to_owned();
+        }
+    }
+    Ok(())
 }
 
 /// Why a publish did not apply.
@@ -339,14 +403,16 @@ pub async fn publish(
     }
 
     let ingested = match scratch {
-        Some(s) => s
-            .ingest(repo.handle.local())
-            .await
-            .map_err(PublishError::Other)?,
+        Some(s) => s.pack().await.map_err(PublishError::Other)?,
         None => None,
     };
-    let _claim = ingested.as_ref().map(|p| PackClaim::new(repo, p));
-    repo.handle.local().fill_peeled(&mut txn);
+    let peel_dir = match scratch {
+        Some(s) => s.git().clone(),
+        None => GitDir::new(&repo.r.exec, repo.handle.local().path()),
+    };
+    fill_peeled(&peel_dir, &mut txn)
+        .await
+        .map_err(PublishError::Other)?;
     if txn.updates.is_empty() {
         return Ok(0);
     }
@@ -394,67 +460,6 @@ pub async fn commit(
         .publish_push(pack.cloned(), txn, meta)
         .await
         .map_err(wal_status)
-}
-
-/// A publish's hold on a pack it ingested into the local cache. Dropped (success, failure,
-/// or the request's future dropped), the last holder removes the pack from the cache unless
-/// the manifest references it: the cache then holds only what the manifest references, so
-/// nothing later can lean on objects the bucket lacks. Counted per process, so a failing
-/// request never removes a pack an identical concurrent request is still publishing.
-pub struct PackClaim {
-    repo: OpenRepo,
-    checksum: walgit_git::ObjectId,
-    key: String,
-}
-
-impl PackClaim {
-    pub fn new(repo: &OpenRepo, pack: &IngestedPack) -> Self {
-        let key = format!("{}/{}", repo.r.id, pack.checksum.to_hex());
-        if let Ok(mut m) = repo.r.storage.inflight_packs.lock() {
-            *m.entry(key.clone()).or_insert(0) += 1;
-        }
-        Self {
-            repo: repo.clone(),
-            checksum: pack.checksum,
-            key,
-        }
-    }
-}
-
-impl Drop for PackClaim {
-    fn drop(&mut self) {
-        let last = match self.repo.r.storage.inflight_packs.lock() {
-            Ok(mut m) => match m.get_mut(&self.key) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
-                _ => {
-                    m.remove(&self.key);
-                    true
-                }
-            },
-            Err(_) => false,
-        };
-        if !last {
-            return;
-        }
-        let hex = self.checksum.to_hex().to_string();
-        if self
-            .repo
-            .handle
-            .manifest()
-            .packs
-            .iter()
-            .any(|p| p.checksum == hex)
-        {
-            return;
-        }
-        tracing::info!(repo = %self.repo.r.id, pack = %hex, "removing a pack whose publish did not commit");
-        if let Err(e) = self.repo.handle.local().remove_pack(&self.checksum) {
-            tracing::warn!(repo = %self.repo.r.id, pack = %hex, error = %e, "removing an unpublished pack");
-        }
-    }
 }
 
 /// `tips` and everything they reach exist in the manifest's packs plus `pack`, stopping at
@@ -576,56 +581,17 @@ pub async fn zero_oid(repo: &OpenRepo) -> Result<String, Status> {
     })
 }
 
-/// Publish `scratch`'s new objects without any ref update (one tier-0 pack entry), for RPCs that
-/// only create objects (`UserSquash`). `None` when the scratch repository holds no new objects.
+/// Publish `scratch`'s new objects without any ref update (one tier-0 pack entry), for RPCs
+/// that only create objects (`UserSquash`). `None` when the scratch repository holds no new
+/// objects.
 pub async fn publish_objects(repo: &OpenRepo, scratch: &Scratch) -> Result<Option<u64>, Status> {
-    let ids = scratch.new_objects().await?;
-    if ids.is_empty() {
+    // The pack stays in the scratch until its commit; walgit moves it into the cache after.
+    let Some(pack) = scratch.pack().await? else {
         return Ok(None);
-    }
-    let dir = scratch
-        .git
-        .exec
-        .tempdir("objects-")
-        .map_err(|e| Status::internal(format!("pack dir: {e}")))?;
-    let mut input = ids.join("\n");
-    input.push('\n');
-    let base = dir.path().join("pack");
-    let out = git::run_raw(
-        &scratch.git,
-        [
-            "pack-objects".as_ref(),
-            "--quiet".as_ref(),
-            base.as_os_str(),
-        ],
-        Some(input.as_bytes()),
-    )
-    .await?;
-    if !out.success() {
-        return Err(Status::internal(format!(
-            "pack-objects: {}",
-            out.stderr_str()
-        )));
-    }
-    let checksum = out.stdout_str().trim().to_owned();
-    let pack = dir.path().join(format!("pack-{checksum}.pack"));
-    let idx = dir.path().join(format!("pack-{checksum}.idx"));
-    match repo.handle.add_pack(&pack, &idx, 0, None).await {
-        Ok(seq) => Ok(Some(seq)),
-        Err(e) => {
-            // `add_pack` installs the pack locally before it publishes: drop it again unless
-            // the manifest references it (see `discard_unpublished`).
-            if !repo
-                .handle
-                .manifest()
-                .packs
-                .iter()
-                .any(|p| p.checksum == checksum)
-                && let Ok(oid) = walgit_git::ObjectId::from_hex(checksum.as_bytes())
-            {
-                let _ = repo.handle.local().remove_pack(&oid);
-            }
-            Err(wal_status(e))
-        }
-    }
+    };
+    repo.handle
+        .add_pack(&pack.pack_path, &pack.idx_path, 0, None)
+        .await
+        .map(Some)
+        .map_err(wal_status)
 }

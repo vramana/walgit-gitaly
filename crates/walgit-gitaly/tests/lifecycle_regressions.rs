@@ -142,32 +142,34 @@ async fn create_after_a_removal_elsewhere_is_fresh() {
     assert_eq!(branches(&cold, &path).await, Ok(false));
 }
 
-/// A create stuck before its seal (here: its seal write never answers, as if the process were
-/// killed) leaves a pending repository that no request sees, on the creating instance too.
+/// A create killed at its one manifest write (the write never answers, as if the process
+/// died) leaves no repository, on its own instance too; the retry after a restart creates it.
 #[tokio::test]
-async fn a_pending_create_is_invisible_on_its_own_instance() {
+async fn a_killed_create_leaves_nothing() {
     let bucket: DynStore = walgit_store::memory::MemoryStore::shared();
     let lossy = Lossy::new(bucket.clone());
     let cache = tempfile::tempdir().unwrap();
     let s = server(lossy.clone(), cache.path()).await;
 
-    // Find the seal: the last manifest write of a create.
+    // The manifest write of a create (its only one, and its last).
     lossy.arm(None);
     create(&s, &hashed_path("probe")).await.unwrap();
     let log = lossy.disarm();
-    let seal = log
+    let manifest_writes: Vec<usize> = log
         .iter()
-        .rposition(|w| w.starts_with("put ") && w.contains("manifest.pb"))
-        .unwrap();
-    assert!(
-        log[..seal]
-            .iter()
-            .any(|w| w.starts_with("put ") && w.contains("manifest.pb")),
-        "expected a pending manifest before the seal: {log:?}"
+        .enumerate()
+        .filter(|(_, w)| w.starts_with("put ") && w.contains("manifest.pb"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        manifest_writes.len(),
+        1,
+        "one manifest write per create: {log:?}"
     );
+    let at = manifest_writes[0];
 
-    let path = hashed_path("pending");
-    lossy.arm(Some((seal, Fault::Hang)));
+    let path = hashed_path("killed");
+    lossy.arm(Some((at, Fault::Hang)));
     let (url, r) = (s.url.clone(), repo_on(&s, &path));
     let stuck = tokio::spawn(async move {
         RepositoryServiceClient::connect(url)
@@ -180,15 +182,18 @@ async fn a_pending_create_is_invisible_on_its_own_instance() {
             .await
     });
     tokio::time::timeout(Duration::from_secs(10), async {
-        while lossy.writes_seen() <= seal {
+        while lossy.writes_seen() <= at {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the create never reached its seal");
+    .expect("the create never reached its manifest write");
     lossy.disarm();
 
-    assert!(!exists(&s, &path).await);
+    // (Not `RepositoryExists`: it waits for the create/remove lock the stuck create holds;
+    // a killed process would have released it.)
+    let target = s.state.resolve(Some(&repo_on(&s, &path))).unwrap();
+    assert!(!target.exists().await.unwrap());
     assert_eq!(branches(&s, &path).await, Err(tonic::Code::NotFound));
     let write = RepositoryServiceClient::connect(s.url.clone())
         .await
@@ -212,7 +217,7 @@ async fn a_pending_create_is_invisible_on_its_own_instance() {
     assert_eq!(refs.unwrap_err().code(), tonic::Code::NotFound);
     stuck.abort();
 
-    // After the "kill", a retried create takes the pending manifest over.
+    // After the "kill", the retried create succeeds.
     let s2 = server(lossy.clone(), cache.path()).await;
     create(&s2, &path).await.unwrap();
     assert!(exists(&s2, &path).await);

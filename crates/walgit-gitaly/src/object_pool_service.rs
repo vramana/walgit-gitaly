@@ -39,7 +39,6 @@ use gitaly_proto::{
 use regex::Regex;
 use tonic::{Request, Response, Status};
 use walgit_git::ObjectFormat;
-use walgit_store::ObjectStoreExt;
 use walgit_wal::WalError;
 
 use crate::git::{self, GitDir};
@@ -113,12 +112,13 @@ impl ObjectPoolService for Service {
         let format = object_format(&origin);
         // Like every create: serialised with removals of the pool, and removed again if the
         // fetch fails or the request is cancelled (Gitaly creates pools atomically).
-        crate::repository_import::create_repo(&pool, format, "creating object pool", |pool_open| {
+        crate::repository_import::create_repo(&pool, format, "creating object pool", |dir| {
             let origin = origin.clone();
             async move {
-                fetch_from_origin(&origin, &pool_open).await.map_err(|e| {
+                fetch_origin_into(&origin, &dir).await.map_err(|e| {
                     Status::new(e.code(), format!("creating object pool: {}", e.message()))
-                })
+                })?;
+                Ok(None)
             }
         })
         .await?;
@@ -150,6 +150,7 @@ impl ObjectPoolService for Service {
         }
         crate::sidecar::write(
             member.handle.store(),
+            &member.handle.manifest().incarnation,
             POOL_LINK_KEY,
             Some(pool.relative_path.clone().into_bytes()),
         )
@@ -164,9 +165,14 @@ impl ObjectPoolService for Service {
     ) -> Result<Response<DisconnectGitAlternatesResponse>, Status> {
         let req = request.into_inner();
         let member = self.state.open(req.repository.as_ref()).await?;
-        crate::sidecar::write(member.handle.store(), POOL_LINK_KEY, None)
-            .await
-            .map_err(|e| Status::internal(format!("removing pool link: {e}")))?;
+        crate::sidecar::write(
+            member.handle.store(),
+            &member.handle.manifest().incarnation,
+            POOL_LINK_KEY,
+            None,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("removing pool link: {e}")))?;
         Ok(Response::new(DisconnectGitAlternatesResponse {}))
     }
 
@@ -248,14 +254,15 @@ impl ObjectPoolService for Service {
 
 /// The pool `repo` was linked to, if any.
 pub async fn linked_pool(repo: &OpenRepo) -> Result<Option<String>, Status> {
-    let got = repo
-        .handle
-        .store()
-        .get_bytes(POOL_LINK_KEY)
-        .await
-        .map_err(|e| Status::internal(format!("reading pool link: {e}")))?;
+    let got = crate::sidecar::read(
+        repo.handle.store(),
+        &repo.handle.manifest().incarnation,
+        POOL_LINK_KEY,
+    )
+    .await
+    .map_err(|e| Status::internal(format!("reading pool link: {e}")))?;
     Ok(got
-        .map(|(_, body)| String::from_utf8_lossy(&body).trim().to_owned())
+        .map(|body| String::from_utf8_lossy(&body).trim().to_owned())
         .filter(|p| !p.is_empty()))
 }
 
@@ -268,35 +275,40 @@ fn object_format(repo: &OpenRepo) -> ObjectFormat {
 
 /// Gitaly's `FetchFromOrigin`: fetch `+refs/*:refs/remotes/origin/*` from the origin into the
 /// pool, pruning refs the origin no longer has, and publish the result in one CAS.
+/// Fetch every ref of `origin` into the repository `target`, under the pool namespace.
+async fn fetch_origin_into(origin: &OpenRepo, target: &GitDir) -> Result<(), Status> {
+    let target = target.clone();
+    origin
+        .read(|origin_dir| async move {
+            let out = git::run_raw(
+                &target,
+                [
+                    "fetch".as_ref(),
+                    "--quiet".as_ref(),
+                    "--no-tags".as_ref(),
+                    "--no-write-fetch-head".as_ref(),
+                    "--no-show-forced-updates".as_ref(),
+                    origin_dir.path.as_os_str(),
+                    format!("+refs/*:{POOL_REF_NAMESPACE}*").as_ref(),
+                ],
+                None,
+            )
+            .await?;
+            if !out.success() {
+                return Err(Status::internal(format!(
+                    "fetch from origin: {}",
+                    out.stderr_str()
+                )));
+            }
+            Ok(())
+        })
+        .await
+}
+
 async fn fetch_from_origin(origin: &OpenRepo, pool: &OpenRepo) -> Result<(), Status> {
     pool.read(|pool_dir| async move {
         let scratch = Scratch::new(&pool_dir).await?;
-        let target = scratch.git().clone();
-        origin
-            .read(|origin_dir| async move {
-                let out = git::run_raw(
-                    &target,
-                    [
-                        "fetch".as_ref(),
-                        "--quiet".as_ref(),
-                        "--no-tags".as_ref(),
-                        "--no-write-fetch-head".as_ref(),
-                        "--no-show-forced-updates".as_ref(),
-                        origin_dir.path.as_os_str(),
-                        format!("+refs/*:{POOL_REF_NAMESPACE}*").as_ref(),
-                    ],
-                    None,
-                )
-                .await?;
-                if !out.success() {
-                    return Err(Status::internal(format!(
-                        "fetch from origin: {}",
-                        out.stderr_str()
-                    )));
-                }
-                Ok(())
-            })
-            .await?;
+        fetch_origin_into(origin, scratch.git()).await?;
 
         let fetched = list_refs(scratch.git()).await?;
         let current = list_refs(&pool_dir).await?;

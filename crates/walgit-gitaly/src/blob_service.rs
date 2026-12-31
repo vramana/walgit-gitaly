@@ -335,7 +335,6 @@ impl QuarantineView {
             path: dir.path.clone(),
             object_dir: Some(objects),
             exec: dir.exec.clone(),
-            live_packs: dir.live_packs.clone(),
         };
         Ok(Self {
             view: Some((tmp, view_dir)),

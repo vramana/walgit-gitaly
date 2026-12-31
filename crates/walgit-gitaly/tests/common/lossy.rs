@@ -15,8 +15,6 @@ pub enum Fault {
     LandedThen500,
     LandedThen412,
     NotLanded,
-    /// Reported as written, never stored (a store that lies; for testing safety nets).
-    Swallowed,
     /// Reported failed at once (a timeout), but the request reaches the bucket later and is
     /// applied then, conditions evaluated at that moment.
     Delayed,
@@ -114,11 +112,6 @@ impl ObjectStore for Lossy {
                 });
                 Err(lost(key))
             }
-            Some(Fault::Swallowed) => Ok(ObjectMeta {
-                key: key.into(),
-                size: 0,
-                version: Version::new("swallowed"),
-            }),
             Some(Fault::LandedThen500) => {
                 self.inner.put(key, body, opts).await?;
                 Err(lost(key))
@@ -145,7 +138,6 @@ impl ObjectStore for Lossy {
                 });
                 Err(lost(key))
             }
-            Some(Fault::Swallowed) => Ok(()),
             Some(Fault::LandedThen500 | Fault::LandedThen412) => {
                 self.inner.delete(key, if_version).await?;
                 Err(lost(key))

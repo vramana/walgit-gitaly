@@ -60,19 +60,21 @@ pub async fn from_remote(
         // hold it.
         crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await?;
     } else {
-        // A new replica is verified before it is sealed: one that does not verify is never
-        // visible at all.
+        // A new replica is created in one write with everything fetched from the source, then
+        // read back from the bucket; one that does not verify is removed again.
         let what = "replicating repository";
-        create_repo(
-            target,
-            walgit_format(&src.format),
-            what,
-            |open| async move {
-                sync(&open, &src).await?;
-                crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await
-            },
-        )
+        let head = src.head.clone();
+        create_repo(target, walgit_format(&src.format), what, |dir| async move {
+            fetch_into(&dir, &src).await?;
+            Ok(head)
+        })
         .await?;
+        if let Err(e) = crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await {
+            if let Err(removal) = crate::repository_import::remove_repository(target).await {
+                tracing::error!(repo = %target.id, error = %removal.message(), "removing a replica that did not verify");
+            }
+            return Err(e);
+        }
     }
     Ok(custom_hooks)
 }
@@ -232,6 +234,38 @@ async fn missing_objects(dir: &GitDir, oids: &[String]) -> Result<Vec<String>, S
 /// `git fetch` the `oids` from the source into a scratch repository that borrows `open`'s
 /// objects (so negotiation offers everything the target already has).
 async fn fetch(open: &OpenRepo, src: &Source, oids: Vec<String>) -> Result<Scratch, Status> {
+    open.read(|dir| async move {
+        let scratch = Scratch::new(&dir).await?;
+        fetch_oids(scratch.git(), src, oids).await?;
+        Ok(scratch)
+    })
+    .await
+}
+
+/// A new replica's content: every source object and ref, fetched into the empty scratch
+/// repository `dir` (`create_repo` then commits it in one write).
+async fn fetch_into(dir: &GitDir, src: &Source) -> Result<(), Status> {
+    let wanted: BTreeSet<&str> = src.refs.iter().map(|(_, oid)| oid.as_str()).collect();
+    fetch_oids(dir, src, wanted.into_iter().map(str::to_owned).collect()).await?;
+    let mut input = String::new();
+    for (name, oid) in &src.refs {
+        input.push_str(&format!("create {name} {oid}\n"));
+    }
+    let out = git::run_raw(dir, ["update-ref", "--stdin"], Some(input.as_bytes())).await?;
+    if !out.success() {
+        return Err(Status::internal(format!(
+            "replicating repository: setting refs: {}",
+            out.stderr_str()
+        )));
+    }
+    Ok(())
+}
+
+/// `git fetch` the `oids` from the source into the repository `dir`.
+async fn fetch_oids(dir: &GitDir, src: &Source, oids: Vec<String>) -> Result<(), Status> {
+    if oids.is_empty() {
+        return Ok(());
+    }
     let loopback = src
         .remote
         .upload_pack_url(
@@ -240,66 +274,60 @@ async fn fetch(open: &OpenRepo, src: &Source, oids: Vec<String>) -> Result<Scrat
         )
         .await?;
     let url = OsString::from(&loopback.url);
-    let scratch = open
-        .read(|dir| async move {
-            let scratch = Scratch::new(&dir).await?;
-            let args: Vec<OsString> = [
-                "fetch",
-                "--quiet",
-                "--stdin",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-auto-maintenance",
-                "--no-recurse-submodules",
-            ]
-            .into_iter()
-            .map(OsString::from)
-            .chain([url])
-            .collect();
-            let mut cmd = git::command(scratch.git(), &args);
-            let config: Vec<(String, String)> = [
-                ("protocol.version", "2"),
-                ("fetch.fsckObjects", "false"),
-                ("fetch.writeCommitGraph", "false"),
-                ("fetch.negotiationAlgorithm", "skipping"),
-                ("transfer.bundleURI", "false"),
-                ("http.followRedirects", "false"),
-                ("credential.helper", ""),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-            config_env(&mut cmd, &config);
-            let mut child = cmd
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| Status::internal(format!("spawning git fetch: {e}")))?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| Status::internal("git fetch: no stdin"))?;
-            let mut refspecs = oids.join("\n").into_bytes();
-            refspecs.push(b'\n');
-            let writer = tokio::spawn(async move {
-                let _ = stdin.write_all(&refspecs).await;
-                let _ = stdin.shutdown().await;
-            });
-            let out = child
-                .wait_with_output()
-                .await
-                .map_err(|e| Status::internal(format!("waiting for git fetch: {e}")))?;
-            let _ = writer.await;
-            if !out.status.success() {
-                return Err(Status::internal(format!(
-                    "replicating repository: fetch from source: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
-            Ok(scratch)
-        })
-        .await?;
+    let args: Vec<OsString> = [
+        "fetch",
+        "--quiet",
+        "--stdin",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain([url])
+    .collect();
+    let mut cmd = git::command(dir, &args);
+    let config: Vec<(String, String)> = [
+        ("protocol.version", "2"),
+        ("fetch.fsckObjects", "false"),
+        ("fetch.writeCommitGraph", "false"),
+        ("fetch.negotiationAlgorithm", "skipping"),
+        ("transfer.bundleURI", "false"),
+        ("http.followRedirects", "false"),
+        ("credential.helper", ""),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    config_env(&mut cmd, &config);
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| Status::internal(format!("spawning git fetch: {e}")))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Status::internal("git fetch: no stdin"))?;
+    let mut refspecs = oids.join("\n").into_bytes();
+    refspecs.push(b'\n');
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&refspecs).await;
+        let _ = stdin.shutdown().await;
+    });
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| Status::internal(format!("waiting for git fetch: {e}")))?;
+    let _ = writer.await;
     drop(loopback);
-    Ok(scratch)
+    if !out.status.success() {
+        return Err(Status::internal(format!(
+            "replicating repository: fetch from source: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
 }

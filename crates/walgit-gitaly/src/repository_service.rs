@@ -30,7 +30,6 @@ use gitaly_proto::*;
 use tokio::io::AsyncWriteExt;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, Streaming};
-use walgit_store::ObjectStoreExt;
 
 use crate::git::{self, GitDir};
 use crate::repository_import::{
@@ -491,11 +490,8 @@ impl RepositoryService for Service {
             }
             Some(full).filter(|h| h != "refs/heads/main")
         };
-        import::create_repo(&target, format, "creating repository", |open| async move {
-            if let Some(head) = head {
-                write::publish(&open, None, Vec::new(), vec![write::head_update(&head)]).await?;
-            }
-            Ok(())
+        import::create_repo(&target, format, "creating repository", |_| async move {
+            Ok(head)
         })
         .await?;
         Ok(Response::new(CreateRepositoryResponse {}))
@@ -1430,21 +1426,22 @@ fn percent_decode(s: &str) -> String {
 }
 
 async fn load_custom_hooks(open: &OpenRepo) -> Result<Vec<u8>, Status> {
-    Ok(open
-        .handle
-        .store()
-        .get_bytes(CUSTOM_HOOKS_KEY)
-        .await
-        .map_err(|e| Status::internal(format!("reading custom hooks: {e}")))?
-        .map(|(_, b)| b.to_vec())
-        .unwrap_or_default())
+    Ok(crate::sidecar::read(
+        open.handle.store(),
+        &open.handle.manifest().incarnation,
+        CUSTOM_HOOKS_KEY,
+    )
+    .await
+    .map_err(|e| Status::internal(format!("reading custom hooks: {e}")))?
+    .unwrap_or_default())
 }
 
 /// Store the hooks tarball (empty data removes it, like extracting an empty archive does).
 async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status> {
     let store = open.handle.store();
+    let incarnation = open.handle.manifest().incarnation.clone();
     if data.is_empty() {
-        return crate::sidecar::write(store, CUSTOM_HOOKS_KEY, None)
+        return crate::sidecar::write(store, &incarnation, CUSTOM_HOOKS_KEY, None)
             .await
             .map_err(|e| Status::internal(format!("setting custom hooks: {e}")));
     }
@@ -1474,7 +1471,7 @@ async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    crate::sidecar::write(store, CUSTOM_HOOKS_KEY, Some(data))
+    crate::sidecar::write(store, &incarnation, CUSTOM_HOOKS_KEY, Some(data))
         .await
         .map_err(|e| Status::internal(format!("setting custom hooks: {e}")))
 }

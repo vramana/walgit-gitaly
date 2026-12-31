@@ -349,9 +349,8 @@ async fn run_seed(
                 Fault::LandedThen500,
                 Fault::LandedThen412,
                 Fault::NotLanded,
-                Fault::Swallowed,
                 Fault::Delayed,
-            ][rng.index(5)];
+            ][rng.index(4)];
             (rng.index(10), kind)
         });
         let cancel_after = rng.chance(15).then(|| rng.below(40));

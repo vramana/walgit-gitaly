@@ -770,7 +770,6 @@ pub async fn list_all_commits(
                     path: dir.path.clone(),
                     object_dir: Some(view.path().to_path_buf()),
                     exec: dir.exec.clone(),
-                    live_packs: dir.live_packs.clone(),
                 };
                 _view = Some(view);
                 d

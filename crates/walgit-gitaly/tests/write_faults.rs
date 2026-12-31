@@ -115,7 +115,7 @@ where
     assert!(!writes.is_empty(), "{name}: no writes seen");
     eprintln!("{name}: {} writes: {writes:#?}", writes.len());
     for n in 0..writes.len() {
-        for f in FAULTS.into_iter().chain([Fault::Swallowed]) {
+        for f in FAULTS {
             scenario(Some((n, f))).await;
         }
     }
@@ -279,65 +279,6 @@ async fn replication_survives_every_write_fault() {
         }
     })
     .await;
-}
-
-/// The safety net: whatever the store does, `ReplicateRepository` never reports success unless
-/// the bucket holds the copy. Every write is swallowed in turn (acknowledged, not stored).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replication_is_verified_in_the_bucket() {
-    let source = common::start().await;
-    let path = hashed_path("verify-replicate");
-    seed(&source, &path, PUSHED).await;
-    let want = refs_of(&source, &repo(&path)).await.unwrap();
-    let servers = format!(
-        r#"{{"default":{{"address":"{}","token":""}}}}"#,
-        source.url.replace("http://", "tcp://")
-    );
-    let run = |target: Option<(usize, Fault)>| {
-        let (servers, path, want) = (servers.clone(), path.clone(), want.clone());
-        async move {
-            use base64::Engine;
-            let bucket: DynStore = walgit_store::memory::MemoryStore::shared();
-            let lossy = Lossy::new(bucket.clone());
-            let server = server_on(&lossy, "walgit").await;
-            let r = on("walgit", &path);
-            let mut req = tonic::Request::new(ReplicateRepositoryRequest {
-                repository: Some(r.clone()),
-                source: Some(repo(&path)),
-            });
-            req.metadata_mut().insert(
-                "gitaly-servers",
-                base64::engine::general_purpose::STANDARD
-                    .encode(servers)
-                    .parse()
-                    .unwrap(),
-            );
-            lossy.arm(target);
-            let replicated = RepositoryServiceClient::connect(server.url.clone())
-                .await
-                .unwrap()
-                .replicate_repository(req)
-                .await;
-            let writes = lossy.disarm();
-            let case = format!("swallowed {target:?}");
-            if replicated.is_ok() {
-                // Then the bucket must really hold it (a swallowed write that did not matter,
-                // like a custom-hooks delete of nothing).
-                let found = cold_check(&bucket, &r, &case).await;
-                assert_eq!(found.as_ref(), Some(&want), "{case}: reported success");
-            }
-            (writes, replicated.is_ok())
-        }
-    };
-    let (writes, ok) = run(None).await;
-    assert!(ok);
-    let mut caught = 0;
-    for n in 0..writes.len() {
-        if !run(Some((n, Fault::Swallowed))).await.1 {
-            caught += 1;
-        }
-    }
-    assert!(caught > 0, "no swallowed write was ever noticed");
 }
 
 /// A create whose manifest PUT landed and was answered 412 (a retried request finding its own

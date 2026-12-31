@@ -36,7 +36,6 @@ pub async fn in_bucket(
             "replicated repository does not verify in the bucket: {what}: {detail}"
         ))
     };
-    // `open_any`: a new replica is verified before its create is sealed.
     // Only what the bucket says (an object missing, a mismatch) is DataLoss; failing to talk
     // to it says nothing about the copy and is Unavailable (GitLab retries the move).
     let read_error = |what: &str, e: walgit_wal::WalError| match &e {
@@ -51,7 +50,7 @@ pub async fn in_bucket(
         _ => failed(what, e.to_string()),
     };
     let handle = registry
-        .open_any(&target.id)
+        .open(&target.id)
         .await
         .map_err(|e| read_error("open", e))?;
     let guard = handle

@@ -22,13 +22,14 @@ use std::path::{Path, PathBuf};
 
 use tonic::Status;
 use walgit_git::ObjectFormat;
+use walgit_proto::v1::{RefTransaction, RefUpdate};
 use walgit_wal::WalError;
 
 use std::sync::Arc;
 
 use crate::exec::Exec;
 use crate::git::{self, GitDir};
-use crate::repository_util::{config_env, head_target, list_refs, object_format, zero_oid};
+use crate::repository_util::{config_env, head_target, list_refs, object_format};
 use crate::state::{OpenRepo, RepoRef, wal_status};
 use crate::write::{self, Scratch, Update};
 
@@ -224,7 +225,10 @@ pub fn already_exists(what: &str) -> Status {
     Status::already_exists(format!("{what}: repository exists already"))
 }
 
-/// Create `target` with `format`, then run `populate`; on failure the new repository is removed.
+/// Create `target` holding what `populate` puts into an empty scratch repository (objects,
+/// refs, and the `HEAD` it returns), in **one** manifest write: walgit uploads the pack and the
+/// first log segment, then creates the manifest. Before that write nothing is visible; after
+/// it the whole repository is. A failed or cancelled create leaves only unreferenced objects.
 pub async fn create_repo<F, Fut>(
     target: &RepoRef,
     format: ObjectFormat,
@@ -232,81 +236,58 @@ pub async fn create_repo<F, Fut>(
     populate: F,
 ) -> Result<(), Status>
 where
-    F: FnOnce(OpenRepo) -> Fut,
-    Fut: std::future::Future<Output = Result<(), Status>>,
+    F: FnOnce(GitDir) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, Status>>,
 {
     // Serialised with removals of this repository on this instance.
     let _lock = target.storage.lifecycle_lock(&target.id).await;
     if target.exists().await? {
         return Err(already_exists(what));
     }
-    // Pending until sealed: nobody sees the repository while it is populated, and a create
-    // that fails or is cancelled is never seen at all (the next create of this path takes the
-    // unfinished manifest over). Nothing is deleted on failure.
-    let handle = target
+    let scratch = Scratch::empty(&target.exec, format.as_str()).await?;
+    let head = populate(scratch.git().clone()).await?;
+    let refs = list_refs(scratch.git()).await?;
+    let pack = scratch.pack().await?;
+    let zero = crate::repository_util::zero_oid(format.as_str());
+    let mut txn = RefTransaction {
+        updates: refs
+            .into_iter()
+            .map(|(name, oid)| RefUpdate {
+                name,
+                old_oid: zero.clone(),
+                new_oid: oid,
+                ..RefUpdate::default()
+            })
+            .collect(),
+        push_options: Vec::new(),
+        atomic: true,
+    };
+    txn.updates.extend(head.as_deref().map(write::head_update));
+    for u in &txn.updates {
+        walgit_git::validate_ref_update(u).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    }
+    write::fill_peeled(scratch.git(), &mut txn).await?;
+    let initial =
+        (pack.is_some() || !txn.updates.is_empty()).then_some(walgit_wal::Initial { pack, txn });
+    target
         .storage
         .registry
-        .create_pending(&target.id, format)
+        .create_with(&target.id, format, initial)
         .await
         .map_err(|e| match e {
             WalError::AlreadyExists => already_exists(what),
             other => wal_status(other),
         })?;
-    // The registry caches the creator's handle; an unfinished create must not leave it there.
-    let forget = ForgetUnlessSealed {
-        target: Some(target.clone()),
-    };
-    let open = OpenRepo {
-        r: target.clone(),
-        handle: handle.clone(),
-    };
-    populate(open).await?;
-    handle.seal_create().await.map_err(wal_status)?;
-    forget.sealed();
     Ok(())
 }
 
-/// Drops the registry's cached handle of a create that did not get sealed (failed, or the
-/// request was cancelled), so the next open reads the manifest and sees it pending.
-struct ForgetUnlessSealed {
-    target: Option<RepoRef>,
-}
-
-impl ForgetUnlessSealed {
-    fn sealed(mut self) {
-        self.target = None;
-    }
-}
-
-impl Drop for ForgetUnlessSealed {
-    fn drop(&mut self) {
-        if let Some(t) = self.target.take() {
-            t.storage.registry.forget(&t.id);
-        }
-    }
-}
-
 /// Remove a repository, to the end even if the caller goes away (a spawned task, holding the
-/// lifecycle lock). The manifest is removed first: once it is gone the repository is gone, and
-/// what an interruption leaves under its prefix is unreferenced (log segments are keyed by the
-/// repository's incarnation, so a later repository at this path never collides with them).
+/// lifecycle lock). walgit replaces the manifest with a tombstone; nothing is deleted.
 pub async fn remove_repository(r: &RepoRef) -> Result<(), Status> {
     let r = r.clone();
     let task = tokio::spawn(async move {
         let _lock = r.storage.lifecycle_lock(&r.id).await;
-        match r.storage.registry.delete(&r.id).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // Gone already (the manifest delete landed, a later object delete failed):
-                // done, leftovers are harmless.
-                if matches!(r.exists().await, Ok(false)) && !matches!(e, WalError::NotFound) {
-                    tracing::warn!(repo = %r.id, error = %e, "repository removed; some of its objects were left behind");
-                    Ok(())
-                } else {
-                    Err(wal_status(e))
-                }
-            }
-        }
+        r.storage.registry.delete(&r.id).await.map_err(wal_status)
     });
     task.await
         .map_err(|e| Status::internal(format!("removing repository: {e}")))?
@@ -329,33 +310,28 @@ pub async fn create_from_staged(
     let format = object_format(&staged.git()).await?;
     let head = head_target(&staged.git()).await?;
     let remote = staged.path.clone().into_os_string();
-    create_repo(target, walgit_format(&format), what, |open| async move {
-        let fetched = match fetch(
-            &open,
-            Fetch {
+    create_repo(target, walgit_format(&format), what, |dir| async move {
+        let out = git::run_raw(
+            &dir,
+            [
+                OsString::from("fetch"),
+                "--quiet".into(),
+                "--no-tags".into(),
+                "--no-write-fetch-head".into(),
+                "--no-auto-maintenance".into(),
                 remote,
-                refspecs: vec!["+refs/*:refs/*".into()],
-                args: vec!["--no-tags".into()],
-                ..Fetch::default()
-            },
+                "+refs/*:refs/*".into(),
+            ],
+            None,
         )
-        .await
-        {
-            Ok(f) => f,
-            Err(FetchError::Failed(stderr)) => {
-                return Err(Status::internal(format!(
-                    "{what}: fetching objects: {stderr}"
-                )));
-            }
-            Err(FetchError::Other(s)) => return Err(s),
-        };
-        let current = write::current_refs(&open).await?;
-        let updates = plan(&current, &fetched.refs, |_| false, &zero_oid(&format));
-        let extra = head
-            .map(|h| vec![write::head_update(&h)])
-            .unwrap_or_default();
-        write::publish(&open, Some(&fetched.scratch), updates, extra).await?;
-        Ok(())
+        .await?;
+        if !out.success() {
+            return Err(Status::internal(format!(
+                "{what}: fetching objects: {}",
+                out.stderr_str()
+            )));
+        }
+        Ok(head)
     })
     .await
 }

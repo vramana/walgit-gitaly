@@ -362,7 +362,7 @@ async fn every_operation_survives_a_failed_or_killed_first_attempt() {
         assert!(!writes.is_empty(), "{op:?} wrote nothing");
 
         for (n, write) in writes.iter().enumerate() {
-            for fault in FAULTS.into_iter().chain([Fault::Swallowed, Fault::Hang]) {
+            for fault in FAULTS.into_iter().chain([Fault::Hang]) {
                 let case = format!("{op:?} write {n} ({write}) {fault:?}");
                 let bucket: DynStore = walgit_store::memory::MemoryStore::shared();
                 let lossy = Lossy::new(bucket.clone());

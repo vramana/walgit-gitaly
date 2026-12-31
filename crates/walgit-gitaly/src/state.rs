@@ -29,11 +29,6 @@ pub struct Storage {
     /// a slow copy must not hold up any other repository. Entries live while someone holds or
     /// waits for the lock.
     lifecycle: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
-    /// Packs ingested into a local copy for publishes still in flight, by `<repo>/<checksum>`,
-    /// with how many publishes hold each (two identical requests ingest the same pack). A
-    /// pack is only taken out of the cache when the last holder lets go and the manifest does
-    /// not reference it (`write::PackClaim`).
-    pub inflight_packs: Mutex<HashMap<String, usize>>,
 }
 
 impl Storage {
@@ -45,7 +40,6 @@ impl Storage {
             store,
             walgit,
             lifecycle: Mutex::new(HashMap::new()),
-            inflight_packs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -276,10 +270,9 @@ impl RepoRef {
             .map_err(|e| Status::unavailable(format!("checking repository: {e}")))?;
         Ok(match bytes {
             None => false,
-            // A create that has not finished (or never will) is not a repository yet; a
-            // tombstone is a removed one.
+            // A tombstone is a removed repository.
             Some((_, b)) => match walgit_proto::v1::Manifest::decode(b) {
-                Ok(m) => !m.pending_create && !m.removed,
+                Ok(m) => !m.removed,
                 // Damaged: it exists, so it can be reported and removed.
                 Err(_) => true,
             },
@@ -308,7 +301,6 @@ impl OpenRepo {
             path: guard.local().path().to_path_buf(),
             object_dir: self.r.object_dir.clone(),
             exec: self.r.exec.clone(),
-            live_packs: Some(live_packs(&guard.manifest())),
         };
         let out = f(dir).await;
         drop(guard);
@@ -330,20 +322,15 @@ impl OpenRepo {
             path: guard.local().path().to_path_buf(),
             object_dir: self.r.object_dir.clone(),
             exec: self.r.exec.clone(),
-            live_packs: Some(live_packs(&guard.manifest())),
         };
         let out = f(dir).await;
         drop(guard);
         out
     }
 
-    /// A failed sync. `NotFound` means the repository was removed, or removed and created
-    /// again (a new incarnation): drop the cached handle so the next open starts from the
-    /// bucket and discards a local copy that is not this repository's.
+    /// A failed sync. (`NotFound`: the repository was removed, or removed and created again;
+    /// walgit drops the handle, and the next open starts from the bucket.)
     pub fn sync_error(&self, e: WalError) -> Status {
-        if matches!(e, WalError::NotFound) {
-            self.r.storage.registry.forget(&self.r.id);
-        }
         wal_status(e)
     }
 }
@@ -358,10 +345,6 @@ pub fn damaged_as_absent(s: Status) -> Status {
     } else {
         s
     }
-}
-
-fn live_packs(m: &walgit_proto::v1::Manifest) -> Arc<Vec<String>> {
-    Arc::new(m.packs.iter().map(|p| p.checksum.clone()).collect())
 }
 
 /// Map an engine error to the gRPC status Gitaly would return.
