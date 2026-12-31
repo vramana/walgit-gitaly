@@ -36,8 +36,9 @@ pub async fn in_bucket(
             "replicated repository does not verify in the bucket: {what}: {detail}"
         ))
     };
+    // `open_any`: a new replica is verified before its create is sealed.
     let handle = registry
-        .open(&target.id)
+        .open_any(&target.id)
         .await
         .map_err(|e| failed("open", e.to_string()))?;
     let guard = handle

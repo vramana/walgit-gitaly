@@ -323,13 +323,16 @@ pub async fn publish(
     };
     repo.handle.local().fill_peeled(&mut txn);
     if txn.updates.is_empty() {
+        if let Some(p) = &ingested {
+            discard_unpublished(repo, p);
+        }
         return Ok(0);
     }
-    let result: PublishResult = repo
-        .handle
-        .publish_push(ingested, txn, HashMap::new())
-        .await
-        .map_err(|e| PublishError::Other(wal_status(e)))?;
+    let committed = commit(repo, ingested.as_ref(), txn, HashMap::new()).await;
+    if let Some(p) = &ingested {
+        discard_unpublished(repo, p);
+    }
+    let result: PublishResult = committed.map_err(PublishError::Other)?;
     for (name, r) in result.per_ref {
         if let Err(e) = r {
             let message = match e {
@@ -342,6 +345,150 @@ pub async fn publish(
         }
     }
     Ok(result.seq)
+}
+
+/// The one way a ref change made on this server reaches the WAL (pushes, operations, ref
+/// RPCs, imports, replication). Before walgit commits it, every new ref target must be
+/// connected using only objects the manifest references (its packs) and the pack being
+/// added: never objects that merely lie in the local cache (a pack ingested by a publish that
+/// did not commit, say), which the bucket may not hold. walgit then confirms every newly
+/// referenced object is in the bucket before the manifest CAS (`cas_manifest`).
+pub async fn commit(
+    repo: &OpenRepo,
+    pack: Option<&IngestedPack>,
+    txn: RefTransaction,
+    meta: HashMap<String, String>,
+) -> Result<PublishResult, Status> {
+    let tips: Vec<String> = txn
+        .updates
+        .iter()
+        .filter(|u| {
+            u.new_symbolic_target.is_empty() && !crate::repository_util::is_zero_oid(&u.new_oid)
+        })
+        .map(|u| u.new_oid.clone())
+        .collect();
+    if !tips.is_empty() {
+        connected_in_manifest(repo, &tips, pack).await?;
+    }
+    repo.handle
+        .publish_push(pack.cloned(), txn, meta)
+        .await
+        .map_err(wal_status)
+}
+
+/// A pack ingested into the cache for a publish that did not commit: remove it again, unless
+/// the manifest references it (published, now or by someone else). The local cache then holds
+/// only what the manifest references, so nothing later can lean on objects the bucket lacks.
+pub fn discard_unpublished(repo: &OpenRepo, pack: &IngestedPack) {
+    let hex = pack.checksum.to_hex().to_string();
+    if repo
+        .handle
+        .manifest()
+        .packs
+        .iter()
+        .any(|p| p.checksum == hex)
+    {
+        return;
+    }
+    tracing::info!(repo = %repo.r.id, pack = %hex, "removing a pack whose publish did not commit");
+    if let Err(e) = repo.handle.local().remove_pack(&pack.checksum) {
+        tracing::warn!(repo = %repo.r.id, pack = %hex, error = %e, "removing an unpublished pack");
+    }
+}
+
+/// `tips` and everything they reach exist in the manifest's packs plus `pack`, stopping at
+/// what the current refs reach. Runs `rev-list` against an object directory holding links to
+/// exactly those packs.
+async fn connected_in_manifest(
+    repo: &OpenRepo,
+    tips: &[String],
+    pack: Option<&IngestedPack>,
+) -> Result<(), Status> {
+    let guard = repo.handle.sync().await.map_err(|e| repo.sync_error(e))?;
+    let manifest = guard.manifest();
+    let local = guard.local();
+    let view = repo
+        .r
+        .exec
+        .tempdir("connectivity-")
+        .map_err(|e| Status::internal(format!("connectivity: {e}")))?;
+    let pack_dir = view.path().join("pack");
+    std::fs::create_dir_all(&pack_dir)
+        .map_err(|e| Status::internal(format!("connectivity: {e}")))?;
+    let link = |pack_file: &Path| -> Result<(), Status> {
+        for ext in ["pack", "idx", "rev"] {
+            let src = pack_file.with_extension(ext);
+            if ext == "rev" && !src.exists() {
+                continue;
+            }
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            std::os::unix::fs::symlink(&src, pack_dir.join(name)).map_err(|e| {
+                Status::internal(format!("connectivity: linking {}: {e}", src.display()))
+            })?;
+        }
+        Ok(())
+    };
+    for p in &manifest.packs {
+        let path = local
+            .path()
+            .join("objects/pack")
+            .join(format!("pack-{}.pack", p.checksum));
+        if !path.exists() {
+            return Err(Status::unavailable(format!(
+                "connectivity: pack {} of the manifest is not in the local copy",
+                p.checksum
+            )));
+        }
+        link(&path)?;
+    }
+    if let Some(p) = pack
+        && !manifest
+            .packs
+            .iter()
+            .any(|m| m.checksum == p.checksum.to_hex().to_string())
+    {
+        link(&p.pack_path)?;
+    }
+    let mut input = tips.join("\n");
+    input.push('\n');
+    let mut cmd = git::command_in(
+        &repo.r.exec,
+        local.path(),
+        [
+            "rev-list",
+            "--objects",
+            "--stdin",
+            "--not",
+            "--all",
+            "--quiet",
+        ],
+    );
+    cmd.env("GIT_OBJECT_DIRECTORY", view.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Status::internal(format!("connectivity: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| Status::internal(format!("connectivity: {e}")))?;
+    drop(guard);
+    if !out.status.success() {
+        tracing::error!(repo = %repo.r.id, stderr = %String::from_utf8_lossy(&out.stderr).trim(), "new refs reach objects the manifest does not reference");
+        return Err(Status::failed_precondition(format!(
+            "the new refs need objects the repository does not hold: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Current refs (name → oid) from a refs-level sync.
@@ -402,10 +549,22 @@ pub async fn publish_objects(repo: &OpenRepo, scratch: &Scratch) -> Result<Optio
     let checksum = out.stdout_str().trim().to_owned();
     let pack = dir.path().join(format!("pack-{checksum}.pack"));
     let idx = dir.path().join(format!("pack-{checksum}.idx"));
-    let seq = repo
-        .handle
-        .add_pack(&pack, &idx, 0, None)
-        .await
-        .map_err(wal_status)?;
-    Ok(Some(seq))
+    match repo.handle.add_pack(&pack, &idx, 0, None).await {
+        Ok(seq) => Ok(Some(seq)),
+        Err(e) => {
+            // `add_pack` installs the pack locally before it publishes: drop it again unless
+            // the manifest references it (see `discard_unpublished`).
+            if !repo
+                .handle
+                .manifest()
+                .packs
+                .iter()
+                .any(|p| p.checksum == checksum)
+                && let Ok(oid) = walgit_git::ObjectId::from_hex(checksum.as_bytes())
+            {
+                let _ = repo.handle.local().remove_pack(&oid);
+            }
+            Err(wal_status(e))
+        }
+    }
 }

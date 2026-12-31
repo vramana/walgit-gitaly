@@ -1,13 +1,16 @@
 # AGENTS.md
 
-Read `docs/PLAN.md` first, then `vendor/walgit/GOAL.md` and `vendor/walgit/AGENTS.md` for the engine's rules.
+Read `docs/PLAN.md` and `docs/DURABILITY.md` first, then `vendor/walgit/GOAL.md` and `vendor/walgit/AGENTS.md` for the engine's rules.
 `docs/RPC_INVENTORY.md` lists every RPC GitLab 19.6.3 calls, who calls it, and why.
 
 - The Gitaly protocol is the contract. Behaviour (error codes, field semantics, streaming chunk
   shapes) must match upstream Gitaly for the version in `proto/gitaly/VERSION`. When unsure, read
   the Go implementation at that tag (`internal/gitaly/service/<service>/`) and its tests.
 - The object store is the only source of truth. Never acknowledge a write before walgit's
-  manifest CAS succeeds. Local disk is a cache.
+  manifest CAS succeeds. Local disk is a cache. `docs/DURABILITY.md` is the contract: every
+  ref change goes through `write::commit`, every manifest write through walgit's
+  `cas_manifest`, every create through `create_repo` (pending, then sealed); a new operation
+  gets a row in its table.
 - Don't edit `proto/gitaly/*.proto` by hand; use `scripts/update-gitaly-proto.sh`.
 - Prefer changes in this repo over patches to `vendor/walgit`. When the engine needs a change,
   keep it small and upstreamable, and note it in the commit.

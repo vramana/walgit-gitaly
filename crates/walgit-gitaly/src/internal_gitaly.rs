@@ -94,9 +94,9 @@ impl InternalGitaly for Service {
                 )
                 .await;
                 let modification_time = match manifest {
-                    Ok(Some((_, m))) => m.updated_at,
-                    // Deleted since the listing.
-                    Ok(None) => continue,
+                    Ok(Some((_, m))) if !m.pending_create => m.updated_at,
+                    // Deleted since the listing, or a create that has not finished.
+                    Ok(_) => continue,
                     Err(e) => {
                         let _ = tx
                             .send(Err(Status::internal(format!("reading manifest: {e}"))))
@@ -136,7 +136,19 @@ impl InternalGitaly for Service {
                 }
             };
             for (id, relative_path) in repos {
-                let prefixed = Prefixed::new(storage.store.clone(), id.store_prefix());
+                // The repository's own objects (its incarnation's subtree, for newer ones).
+                let root = Prefixed::new(storage.store.clone(), id.store_prefix());
+                let prefixed = match walgit_store::coord::get_message::<walgit_proto::v1::Manifest>(
+                    &root,
+                    walgit_proto::keys::MANIFEST,
+                )
+                .await
+                {
+                    Ok(Some((_, m))) if !m.pending_create => {
+                        walgit_wal::repo_store(&storage.store, &id, &m)
+                    }
+                    _ => continue,
+                };
                 let link = walgit_store::ObjectStoreExt::get_bytes(
                     &prefixed,
                     crate::object_pool_service::POOL_LINK_KEY,

@@ -30,7 +30,7 @@ use gitaly_proto::*;
 use tokio::io::AsyncWriteExt;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, Streaming};
-use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
+use walgit_store::ObjectStoreExt;
 
 use crate::git::{self, GitDir};
 use crate::repository_import::{
@@ -1444,8 +1444,7 @@ async fn load_custom_hooks(open: &OpenRepo) -> Result<Vec<u8>, Status> {
 async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status> {
     let store = open.handle.store();
     if data.is_empty() {
-        return store
-            .delete(CUSTOM_HOOKS_KEY, None)
+        return crate::sidecar::write(store, CUSTOM_HOOKS_KEY, None)
             .await
             .map_err(|e| Status::internal(format!("setting custom hooks: {e}")));
     }
@@ -1475,11 +1474,9 @@ async fn store_custom_hooks(open: &OpenRepo, data: Vec<u8>) -> Result<(), Status
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    store
-        .put_bytes(CUSTOM_HOOKS_KEY, data, PutMode::Overwrite)
+    crate::sidecar::write(store, CUSTOM_HOOKS_KEY, Some(data))
         .await
-        .map_err(|e| Status::internal(format!("setting custom hooks: {e}")))?;
-    Ok(())
+        .map_err(|e| Status::internal(format!("setting custom hooks: {e}")))
 }
 
 /// Make `target` a mirror of `source`: created from a mirror clone when missing, otherwise

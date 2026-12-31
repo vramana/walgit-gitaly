@@ -235,38 +235,53 @@ where
     F: FnOnce(OpenRepo) -> Fut,
     Fut: std::future::Future<Output = Result<(), Status>>,
 {
-    // Held from the existence check until the attempt is settled, including the clean-up of a
-    // cancelled attempt (the guard hands it to that task): a retry waits for it.
-    let lock = target.storage.lifecycle_lock(&target.id).await;
+    // Serialised with removals of this repository on this instance.
+    let _lock = target.storage.lifecycle_lock(&target.id).await;
     if target.exists().await? {
         return Err(already_exists(what));
     }
-    target
+    // Pending until sealed: nobody sees the repository while it is populated, and a create
+    // that fails or is cancelled is never seen at all (the next create of this path takes the
+    // unfinished manifest over). Nothing is deleted on failure.
+    let handle = target
         .storage
         .registry
-        .create(&target.id, format)
+        .create_pending(&target.id, format)
         .await
         .map_err(|e| match e {
             WalError::AlreadyExists => already_exists(what),
             other => wal_status(other),
         })?;
-    // Until `populate` succeeds the new repository is half made: remove it on failure, and
-    // also when this future is dropped (the caller went away mid-copy), from a spawned task
-    // that keeps the lock until the removal is done.
-    let mut guard = RemoveUnlessDone {
-        target: Some((target.clone(), lock)),
+    // The registry caches the creator's handle; an unfinished create must not leave it there.
+    let forget = ForgetUnlessSealed {
+        target: Some(target.clone()),
     };
-    let open = target.open().await?;
-    match populate(open).await {
-        Ok(()) => {
-            guard.target = None;
-            Ok(())
-        }
-        Err(e) => {
-            if let Some((target, _lock)) = guard.target.take() {
-                remove_half_created(&target).await;
-            }
-            Err(e)
+    let open = OpenRepo {
+        r: target.clone(),
+        handle: handle.clone(),
+    };
+    populate(open).await?;
+    handle.seal_create().await.map_err(wal_status)?;
+    forget.sealed();
+    Ok(())
+}
+
+/// Drops the registry's cached handle of a create that did not get sealed (failed, or the
+/// request was cancelled), so the next open reads the manifest and sees it pending.
+struct ForgetUnlessSealed {
+    target: Option<RepoRef>,
+}
+
+impl ForgetUnlessSealed {
+    fn sealed(mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for ForgetUnlessSealed {
+    fn drop(&mut self) {
+        if let Some(t) = self.target.take() {
+            t.storage.registry.forget(&t.id);
         }
     }
 }
@@ -295,31 +310,6 @@ pub async fn remove_repository(r: &RepoRef) -> Result<(), Status> {
     });
     task.await
         .map_err(|e| Status::internal(format!("removing repository: {e}")))?
-}
-
-async fn remove_half_created(target: &RepoRef) {
-    if let Err(del) = target.storage.registry.delete(&target.id).await {
-        tracing::warn!(repo = %target.id, error = %del, "removing half-created repository");
-    }
-}
-
-/// Removes the repository when dropped while still holding it.
-struct RemoveUnlessDone {
-    target: Option<(RepoRef, tokio::sync::OwnedMutexGuard<()>)>,
-}
-
-impl Drop for RemoveUnlessDone {
-    fn drop(&mut self) {
-        if let Some((target, lock)) = self.target.take()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            tracing::warn!(repo = %target.id, "request cancelled: removing half-created repository");
-            rt.spawn(async move {
-                remove_half_created(&target).await;
-                drop(lock);
-            });
-        }
-    }
 }
 
 pub fn walgit_format(name: &str) -> ObjectFormat {

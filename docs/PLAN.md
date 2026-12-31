@@ -103,6 +103,8 @@ unregistered returns `UNIMPLEMENTED`. Implement the most frequent failing RPC, r
 
 ## Deletes in the write path
 
+(Superseded in detail by `docs/DURABILITY.md`, the durability contract.)
+
 Rule: never delete on a guess. An error, a 412, or "I could not see it" is not evidence that
 an object is unreferenced; unreferenced objects are left for a later sweep. Every delete that
 remains, and why it is safe:

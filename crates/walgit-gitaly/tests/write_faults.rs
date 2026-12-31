@@ -115,7 +115,7 @@ where
     assert!(!writes.is_empty(), "{name}: no writes seen");
     eprintln!("{name}: {} writes: {writes:#?}", writes.len());
     for n in 0..writes.len() {
-        for f in FAULTS {
+        for f in FAULTS.into_iter().chain([Fault::Swallowed]) {
             scenario(Some((n, f))).await;
         }
     }

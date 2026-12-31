@@ -143,7 +143,7 @@ async fn cancelled_replication_leaves_no_repository() {
     });
     // Cancel as soon as the target repository exists (the copy is under way).
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !target_ref.exists().await.unwrap() {
+    while !manifest_written(&target_ref).await {
         assert!(
             !call.is_finished(),
             "replication finished before it could be cancelled"
@@ -223,7 +223,7 @@ async fn retry_right_after_a_cancelled_replication_is_intact() {
             let mut client = RepositoryServiceClient::connect(url).await.unwrap();
             client.replicate_repository(first).await
         });
-        while !target_ref.exists().await.unwrap() {
+        while !manifest_written(&target_ref).await {
             assert!(
                 !call.is_finished(),
                 "replication finished before it could be cancelled"
@@ -277,4 +277,15 @@ async fn retry_right_after_a_cancelled_replication_is_intact() {
             .checksum;
         assert_eq!(got, want, "round {round}");
     }
+}
+
+/// The target's manifest is in the bucket: its create has started (it stays invisible, pending,
+/// until the copy is complete and verified).
+async fn manifest_written(r: &walgit_gitaly::state::RepoRef) -> bool {
+    r.storage
+        .store
+        .head(&format!("{}manifest.pb", r.id.store_prefix()))
+        .await
+        .unwrap()
+        .is_some()
 }

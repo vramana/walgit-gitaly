@@ -56,18 +56,24 @@ pub async fn from_remote(
     let (want_refs, want_head) = (src.refs.clone(), src.head.clone());
     if target.exists_settled().await? {
         sync(&target.open().await?, &src).await?;
+        // GitLab deletes the source as soon as this returns: the bucket, not the cache, must
+        // hold it.
+        crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await?;
     } else {
+        // A new replica is verified before it is sealed: one that does not verify is never
+        // visible at all.
         let what = "replicating repository";
         create_repo(
             target,
             walgit_format(&src.format),
             what,
-            |open| async move { sync(&open, &src).await },
+            |open| async move {
+                sync(&open, &src).await?;
+                crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await
+            },
         )
         .await?;
     }
-    // GitLab deletes the source as soon as this returns: the bucket, not the cache, must hold it.
-    crate::verify::in_bucket(target, &want_refs, want_head.as_deref()).await?;
     Ok(custom_hooks)
 }
 

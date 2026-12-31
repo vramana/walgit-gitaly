@@ -39,7 +39,7 @@ use gitaly_proto::{
 use regex::Regex;
 use tonic::{Request, Response, Status};
 use walgit_git::ObjectFormat;
-use walgit_store::{ObjectStore, ObjectStoreExt, PutMode};
+use walgit_store::ObjectStoreExt;
 use walgit_wal::WalError;
 
 use crate::git::{self, GitDir};
@@ -148,16 +148,13 @@ impl ObjectPoolService for Service {
         if !pool.exists().await? {
             return Err(Status::failed_precondition(INVALID_POOL_REPOSITORY));
         }
-        member
-            .handle
-            .store()
-            .put_bytes(
-                POOL_LINK_KEY,
-                pool.relative_path.clone().into_bytes(),
-                PutMode::Overwrite,
-            )
-            .await
-            .map_err(|e| Status::internal(format!("recording pool link: {e}")))?;
+        crate::sidecar::write(
+            member.handle.store(),
+            POOL_LINK_KEY,
+            Some(pool.relative_path.clone().into_bytes()),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("recording pool link: {e}")))?;
         Ok(Response::new(LinkRepositoryToObjectPoolResponse {}))
     }
 
@@ -167,10 +164,9 @@ impl ObjectPoolService for Service {
     ) -> Result<Response<DisconnectGitAlternatesResponse>, Status> {
         let req = request.into_inner();
         let member = self.state.open(req.repository.as_ref()).await?;
-        match member.handle.store().delete(POOL_LINK_KEY, None).await {
-            Ok(()) | Err(walgit_store::StoreError::NotFound { .. }) => {}
-            Err(e) => return Err(Status::internal(format!("removing pool link: {e}"))),
-        }
+        crate::sidecar::write(member.handle.store(), POOL_LINK_KEY, None)
+            .await
+            .map_err(|e| Status::internal(format!("removing pool link: {e}")))?;
         Ok(Response::new(DisconnectGitAlternatesResponse {}))
     }
 

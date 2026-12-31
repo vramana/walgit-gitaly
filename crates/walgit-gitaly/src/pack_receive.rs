@@ -705,15 +705,11 @@ async fn publish(
             atomic: caps.atomic,
         };
         open.handle.local().fill_peeled(&mut txn);
-        let result = match open
-            .handle
-            .publish_push(ingested.clone(), txn, meta.clone())
-            .await
-        {
+        let result = match crate::write::commit(open, ingested.as_ref(), txn, meta.clone()).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!(error = %e, "receive-pack: publish failed");
-                remote_message(sink, caps, &format!("error: {e}\n")).await;
+                tracing::error!(error = %e.message(), "receive-pack: publish failed");
+                remote_message(sink, caps, &format!("error: {}\n", e.message())).await;
                 for &i in &pending {
                     commands[i].error = Some("failed to update ref".into());
                 }
@@ -754,6 +750,10 @@ async fn publish(
             break;
         }
         pending = retry;
+    }
+    // A pack no ref update committed must not stay in the cache (see `write::discard_unpublished`).
+    if let Some(p) = &ingested {
+        crate::write::discard_unpublished(open, p);
     }
     if caps.atomic && any_failed {
         // Nothing of an atomic push lands when one ref fails.

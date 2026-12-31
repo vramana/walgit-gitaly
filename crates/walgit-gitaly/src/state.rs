@@ -260,14 +260,23 @@ impl RepoRef {
     /// Whether the repository's manifest is in the bucket, like Gitaly checks that the
     /// directory is there: a damaged repository still exists (and can be removed).
     pub async fn exists(&self) -> Result<bool, Status> {
-        use walgit_store::ObjectStore;
+        use prost::Message;
+        use walgit_store::ObjectStoreExt;
         let prefixed =
             walgit_store::Prefixed::new(self.storage.store.clone(), self.id.store_prefix());
-        prefixed
-            .head(walgit_proto::keys::MANIFEST)
+        let bytes = prefixed
+            .get_bytes(walgit_proto::keys::MANIFEST)
             .await
-            .map(|m| m.is_some())
-            .map_err(|e| Status::unavailable(format!("checking repository: {e}")))
+            .map_err(|e| Status::unavailable(format!("checking repository: {e}")))?;
+        Ok(match bytes {
+            None => false,
+            // A create that has not finished (or never will) is not a repository yet.
+            Some((_, b)) => match walgit_proto::v1::Manifest::decode(b) {
+                Ok(m) => !m.pending_create,
+                // Damaged: it exists, so it can be reported and removed.
+                Err(_) => true,
+            },
+        })
     }
 }
 
