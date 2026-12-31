@@ -488,6 +488,10 @@ async fn list_all_commits_and_quarantine() {
     let new_commit = walgit_gitaly::git::run(
         scratch.git(),
         [
+            "-c",
+            "user.name=Jane Doe",
+            "-c",
+            "user.email=jane@example.com",
             "commit-tree",
             tree.as_str(),
             "-p",
